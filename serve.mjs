@@ -15,6 +15,7 @@ const routes = {
   '/epub.js': ['src/epub.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
   '/sync.js': ['src/sync.ts', 'text/javascript'],
+  '/sw.js': ['sw.js', 'text/javascript'],
 }
 const port = Number(process.env.PORT || 4173)
 const keyFile = new URL('.weread-key', import.meta.url)

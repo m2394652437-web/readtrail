@@ -2199,6 +2199,8 @@ if (!onComputer) {
   paintSyncStatus()
 }
 
+navigator.serviceWorker?.register('/sw.js').catch(() => {})
+
 void (async () => {
   if (onComputer) await syncLast().catch(showError)
   const last = readLast()
