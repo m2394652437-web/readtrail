@@ -8,7 +8,7 @@ url="http://127.0.0.1:$port/"
 reader_ready() {
   local page
   page=$(curl -fsS --max-time 1 "$url" 2>/dev/null) || return 1
-  [[ "$page" == *'<title>阅迹 · 本地阅读器</title>'* ]]
+  [[ "$page" == *'<meta name="reader-build" content="weread">'* ]]
 }
 
 open_reader() {

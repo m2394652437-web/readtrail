@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>阅迹 · 本地阅读器</title>
+  <meta name="reader-build" content="weread">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/main.js"></script>
+  <script type="module" src="/weread.js"></script>
 </head>
 <body>
-  <header class="top"><strong>阅迹</strong><label class="button primary">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,.markdown" hidden></label></header>
-  <div class="layout">
+  <header class="top"><strong>阅迹</strong><nav class="source-switch" aria-label="书籍来源"><button id="source-local" aria-pressed="true">本地书库</button><button id="source-weread" aria-pressed="false">微信读书</button></nav><label id="import-local" class="button primary">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,.markdown" hidden></label></header>
+  <div class="layout" id="local-layout">
     <aside class="library"><h2>书库</h2><div id="books"></div></aside>
     <main>
       <p id="status" role="status"></p>
@@ -37,5 +39,27 @@
       <button id="export" class="primary">导出 Markdown</button>
     </aside>
   </div>
+  <section id="weread-layout" class="layout" hidden>
+    <aside class="library">
+      <h2>微信读书书架</h2>
+      <button id="weread-refresh">刷新书架</button>
+      <div id="weread-books"></div>
+    </aside>
+    <main>
+      <p id="weread-status" role="status"></p>
+      <section id="weread-book" hidden>
+        <h1 id="weread-title"></h1>
+        <p id="weread-author"></p>
+        <div class="toolbar">
+          <a id="weread-link" class="button primary" target="_blank" rel="noopener noreferrer" hidden></a>
+          <button id="weread-sync">同步进度和笔记</button>
+          <button id="weread-export" disabled>导出 Markdown</button>
+        </div>
+        <p id="weread-progress"></p>
+        <h2>划线与笔记</h2>
+        <div id="weread-notes"></div>
+      </section>
+    </main>
+  </section>
 </body>
 </html>

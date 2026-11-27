@@ -154,7 +154,7 @@ function currentPosition(): Position {
 }
 
 function checkpoint() {
-  if (!book) return
+  if (!book || element('local-layout').hidden) return
   clearTimeout(scrollTimer)
   record.position = currentPosition()
   if (session) session.to = record.position
@@ -163,7 +163,7 @@ function checkpoint() {
 }
 
 function startSession() {
-  if (!book || session) return
+  if (!book || session || element('local-layout').hidden) return
   session = { start: new Date().toISOString(), end: null, from: record.position, to: record.position }
   record.sessions.push(session)
   saveRecord()
@@ -450,6 +450,8 @@ function resizeFont(delta: number) {
 
 element('smaller').onclick = () => resizeFont(-2)
 element('larger').onclick = () => resizeFont(2)
+window.addEventListener('reader:leave-local', endSession)
+window.addEventListener('reader:enter-local', startSession)
 window.addEventListener('pagehide', endSession)
 window.addEventListener('pageshow', event => {
   if (event.persisted) startSession()

@@ -34,3 +34,14 @@ blockquote { margin: .6rem 0; padding-left: .7rem; border-left: 3px solid #8e9c7
 #export { margin-top: .65rem; }
 @media (max-width: 860px) { .layout { grid-template-columns: minmax(0,1fr) minmax(12rem, .46fr); } .library { grid-column: 1 / -1; } #books button { display: inline-block; width: auto; margin-right: .3rem; } }
 @media (max-width: 600px) { .layout { display: block; } main { margin-bottom: 2rem; } }
+
+[hidden] { display: none !important; }
+.top { flex-wrap: wrap; gap: .75rem; }
+.source-switch { display: flex; gap: .4rem; }
+.source-switch [aria-pressed="true"] { color: white; background: #33533e; border-color: #33533e; }
+#weread-layout { grid-template-columns: minmax(13rem, 20%) minmax(0, 1fr); }
+#weread-books { margin-top: .65rem; max-height: 70vh; overflow: auto; }
+#weread-books button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; margin-bottom: .35rem; }
+#weread-status:empty { display: none; }
+#weread-link { text-decoration: none; }
+#weread-notes p { white-space: pre-wrap; overflow-wrap: anywhere; }
