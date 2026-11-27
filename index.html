@@ -20,7 +20,10 @@
       <details name="reader-panels" id="library" class="panel">
         <summary class="button">书库</summary>
         <aside class="panel-body" aria-label="书库">
-          <button id="add-folder" type="button">添加文件夹</button>
+          <div class="library-imports">
+            <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
+            <button id="add-folder" type="button">添加文件夹</button>
+          </div>
           <input id="folder" type="file" webkitdirectory multiple hidden>
           <p id="folder-status" role="status"></p>
           <div id="books"></div>
@@ -50,7 +53,6 @@
           <button id="export" class="primary">导出 Markdown</button>
         </aside>
       </details>
-      <label class="button primary import">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
     </div>
   </header>
   <main id="local-layout">
