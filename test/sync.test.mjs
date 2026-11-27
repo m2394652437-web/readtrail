@@ -13,7 +13,7 @@ test('normalizeRecord fills old data', () => {
   assert.equal(r.positionAt, epoch)
   assert.deepEqual(r.position, p(3))
   assert.deepEqual(r.deleted, [])
-  assert.match(r.notes[0].id, /^[\w-]{36}$/)
+  assert.match(r.notes[0].id, /^[\w-]+$/)
   assert.equal(r.notes[0].updated, epoch)
 })
 
@@ -75,4 +75,16 @@ test('encodeBook and decodeBook round trip', async () => {
   const [key, data, w, h] = back.epub.assets[0]
   assert.deepEqual([key, w, h, data.type, [...await data.bytes()]], ['img/a.png', 10, 20, 'image/png', [1, 2, 3]])
   assert.deepEqual(back.blocks, book.blocks)
+})
+
+test('normalizeRecord gives old notes stable ids', () => {
+  const old = { position: p(0), sessions: [], notes: [{ text: 'a', at: p(1) }, { text: 'b', at: p(1) }] }
+  const ids = normalizeRecord(old).notes.map(n => n.id)
+  assert.deepEqual(normalizeRecord(old).notes.map(n => n.id), ids)
+  assert.notEqual(ids[0], ids[1])
+})
+
+test('position tie keeps the further one', () => {
+  assert.deepEqual(mergeRecord(rec({}), rec({ position: p(40) })).position, p(40))
+  assert.deepEqual(mergeRecord(rec({ position: p(40) }), rec({})).position, p(40))
 })

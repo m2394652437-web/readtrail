@@ -1,7 +1,7 @@
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { normalizeRecord, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type Session } from './sync.js'
+import { deleteRemoteBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
@@ -40,6 +40,8 @@ const historyDelete = element<HTMLButtonElement>('history-delete')
 const historyCancel = element<HTMLButtonElement>('history-cancel')
 const results = element('results')
 const status = element('status')
+const onComputer = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
+const syncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const bookActions = element('book-actions')
 const removeBookButton = element<HTMLButtonElement>('remove-book')
 const storagePrefix = 'readtrail.v1.'
@@ -576,12 +578,64 @@ function saveLast(id: string | null) {
   saveLocal('lastBook', id && { id, at: new Date().toISOString() })
 }
 
-function saveRecord() {
+function saveRecord(sync = onComputer) {
   if (!book) return
   const sessions = session && !qualifiesForHistory(session)
     ? record.sessions.filter(item => item !== session)
     : record.sessions
-  return saveLocal('record.' + book.id, { ...record, sessions })
+  const saved = saveLocal('record.' + book.id, { ...record, sessions })
+  if (saved && sync) {
+    const id = book.id
+    clearTimeout(syncTimers.get(id))
+    syncTimers.set(id, setTimeout(() => {
+      syncTimers.delete(id)
+      void syncRecord(id).catch(showError)
+    }, 3000))
+  }
+  return saved
+}
+
+async function syncRecord(id: string) {
+  const remote = await exchangeRecord(id, normalizeRecord(readLocal('record.' + id, null)))
+  // Merge again with the record as it is now, since reading went on during the request.
+  if (book?.id !== id) {
+    saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
+    return
+  }
+  record = mergeRecord(record, remote)
+  if (session && !record.sessions.includes(session)) {
+    const kept = record.sessions.find(item => item.start === session?.start)
+    if (kept) session = kept
+    else record.sessions.push(session)
+  }
+  saveRecord(false)
+  rebuildUnderlines()
+  paintNotes()
+  paintMarginNotes()
+  paintSidebar()
+}
+
+async function syncLast() {
+  const remote = await exchangeLast(readLast())
+  saveLocal('lastBook', newerLast(readLast(), remote))
+}
+
+async function syncAll() {
+  if (onComputer) {
+    const remote = new Set((await listRemote()).map(item => item.id))
+    for (const info of library) {
+      const stored = !remote.has(info.id) && await loadBook(info.id)
+      if (stored) await uploadBook(stored)
+    }
+  }
+  for (const info of library) await syncRecord(info.id)
+  await syncLast()
+}
+
+// One upload at a time, so importing a folder does not hold every encoded book in memory at once.
+let uploading = Promise.resolve()
+function queueUpload(stored: Book) {
+  if (onComputer) uploading = uploading.then(() => uploadBook(stored)).then(() => {}, showError)
 }
 
 function currentPosition(top = content.getBoundingClientRect().top + content.clientTop): Position {
@@ -960,6 +1014,10 @@ async function openBook(id: string, refresh = false) {
   const loaded = await loadBook(id)
   if (revision !== openRevision || !library.some(info => info.id === id)) return false
   if (!loaded) throw new Error('找不到文档')
+  if (onComputer) {
+    await syncRecord(id).catch(() => {})
+    if (revision !== openRevision || !library.some(info => info.id === id)) return false
+  }
   endSession()
   closeNoteEditor()
   searchRevision++
@@ -1023,6 +1081,7 @@ async function removeBook(info: BookInfo) {
       throw error
     }
     if (readLast()?.id === info.id) saveLast(null)
+    if (onComputer) void deleteRemoteBook(info.id).catch(showError)
     if (book?.id === info.id) {
       endSession()
       closeNoteEditor()
@@ -1061,14 +1120,20 @@ async function importBook(file: File, name = file.name) {
   if (existing) {
     const stored = imported && await loadBook(parsed.id)
     const upgraded = Boolean(imported && (!stored?.epub?.pages || stored.epub.coverKey === undefined))
-    if (upgraded) await storeBook({ ...parsed, name: existing.name, epub: imported?.epub })
+    if (upgraded) {
+      const stored = { ...parsed, name: existing.name, epub: imported?.epub }
+      await storeBook(stored)
+      queueUpload(stored)
+    }
     return { id: parsed.id, added: false, upgraded }
   }
   if (!imported && !parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
-  await storeBook({ ...parsed, name, epub: imported?.epub })
+  const stored = { ...parsed, name, epub: imported?.epub }
+  await storeBook(stored)
   const updated = [...library, { id: parsed.id, name }]
   if (!saveLocal('library', updated)) throw new Error('无法保存书架')
   library = updated
+  queueUpload(stored)
   return { id: parsed.id, added: true, upgraded: false }
 }
 
@@ -2028,5 +2093,9 @@ if (/^#[\da-f]{6}$/i.test(savedUnderlineColor)) {
   underlineColor.value = savedUnderlineColor
   content.style.setProperty('--reader-underline-color', underlineColor.value)
 }
-const last = readLast()
-if (last) void openBook(last.id).catch(showError)
+void (async () => {
+  if (onComputer) await syncLast().catch(showError)
+  const last = readLast()
+  if (last) await openBook(last.id).catch(showError)
+  if (onComputer) await syncAll().catch(showError)
+})()

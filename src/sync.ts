@@ -27,9 +27,10 @@ export function normalizeRecord(value: unknown): Record {
     position,
     positionAt: typeof input.positionAt === 'string' ? input.positionAt : epoch,
     sessions: list(input.sessions).filter(item => typeof item.start === 'string') as Session[],
-    notes: list(input.notes).map(item => typeof item.id === 'string' && typeof item.updated === 'string'
+    // Old notes get ids from their place in the list, so reading the same old record twice gives the same ids.
+    notes: list(input.notes).map((item, index) => typeof item.id === 'string' && typeof item.updated === 'string'
       ? item as Note
-      : { ...item, id: typeof item.id === 'string' ? item.id : crypto.randomUUID(), updated: typeof item.updated === 'string' ? item.updated : epoch } as Note),
+      : { ...item, id: typeof item.id === 'string' ? item.id : 'old-' + index, updated: typeof item.updated === 'string' ? item.updated : epoch } as Note),
     deleted: Array.isArray(input.deleted) ? input.deleted.filter((item: unknown) => typeof item === 'string') : [],
   }
 }
@@ -53,7 +54,9 @@ export function mergeRecord(a: Record, b: Record): Record {
     .sort((x, y) => x.start < y.start ? -1 : x.start > y.start ? 1 : 0)
   const notes = mergeBy(a.notes, b.notes, item => item.id, (next, kept) => next.updated > kept.updated)
     .filter(item => !gone.has(item.id))
-  const newer = b.positionAt > a.positionAt ? b : a
+  // On a tie, as with two old records, the further position wins so an empty record never erases one.
+  const newer = b.positionAt > a.positionAt || b.positionAt === a.positionAt &&
+    (b.position.block > a.position.block || b.position.block === a.position.block && b.position.offset > a.position.offset) ? b : a
   return { position: newer.position, positionAt: newer.positionAt, sessions, notes, deleted }
 }
 
