@@ -8,10 +8,12 @@ type Record = { position: Position; sessions: Session[]; notes: Note[] }
 type BookInfo = { id: string; name: string }
 type Book = BookInfo & { blocks: Block[] }
 
-const pageSize = 48
 const origin: Position = { block: 0, offset: 0 }
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const content = element('content')
+const libraryPanel = element<HTMLDetailsElement>('library')
+const settingsPanel = element<HTMLDetailsElement>('settings')
+const notebookPanel = element<HTMLDetailsElement>('notebook')
 const noteInput = element<HTMLTextAreaElement>('note')
 const quote = element('quote')
 const results = element('results')
@@ -89,7 +91,6 @@ let library = readLocal<BookInfo[]>('library', [])
 let book: Book | undefined
 let record: Record
 let session: Session | undefined
-let page = 0
 let fontSize = readLocal('fontSize', 20)
 let excerpt: Excerpt | undefined
 let captured: Excerpt | undefined
@@ -104,7 +105,10 @@ function paintLibrary() {
     const button = document.createElement('button')
     button.textContent = info.name
     if (info.id === book?.id) button.setAttribute('aria-current', 'true')
-    button.onclick = () => { void openBook(info.id).catch(showError) }
+    button.onclick = () => {
+      libraryPanel.open = false
+      void openBook(info.id).catch(showError)
+    }
     return button
   }))
 }
@@ -134,7 +138,11 @@ function paintSidebar() {
     row.textContent = [item.excerpt?.text, item.text].filter(Boolean).join('\n')
     const jump = document.createElement('button')
     jump.textContent = positionLabel(item.at)
-    jump.onclick = () => navigate(item.at.block)
+    jump.onclick = () => {
+      notebookPanel.open = false
+      navigate(item.at.block)
+      content.focus({ preventScroll: true })
+    }
     row.append(document.createElement('br'), jump)
     return row
   }))
@@ -147,9 +155,14 @@ function saveRecord() {
 
 function currentPosition(): Position {
   const top = content.getBoundingClientRect().top + content.clientTop
-  const blocks = Array.from(content.children) as HTMLElement[]
-  const visible = blocks.find(block => block.getBoundingClientRect().bottom > top) || blocks.at(-1)
-  const index = visible ? Number(visible.dataset.index) : page * pageSize
+  let low = 0
+  let high = Math.max(0, content.children.length - 1)
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    if (content.children[middle].getBoundingClientRect().bottom > top) high = middle
+    else low = middle + 1
+  }
+  const index = low
   return { block: index, offset: book?.blocks[index]?.offset || 0 }
 }
 
@@ -236,37 +249,24 @@ function renderBlock(text: string, index: number, markdown: boolean, hit?: Hit) 
 function navigate(index: number, hit?: Hit) {
   if (!book) return
   index = Math.max(0, Math.min(book.blocks.length - 1, index))
-  const nextPage = Math.floor(index / pageSize)
-  if (page !== nextPage || renderedHit !== hit || !content.firstChild) {
-    page = nextPage
-    renderedHit = hit
-    const first = page * pageSize
-    const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
-    content.replaceChildren(...book.blocks.slice(first, first + pageSize).map(({ text }, offset) => {
-      const index = first + offset
-      return renderBlock(text, index, markdown, hit?.block === index ? hit : undefined)
-    }))
-  }
-  const target = content.children[index % pageSize]
-  const anchor = hit ? target?.querySelector('mark') || target : target
-  const last = content.lastElementChild as HTMLElement | null
-  last?.style.removeProperty('margin-bottom')
-  if (anchor && (index !== page * pageSize || hit)) {
-    const scrollTop = Math.ceil(content.scrollTop + anchor.getBoundingClientRect().top -
-      content.getBoundingClientRect().top - content.clientTop)
-    const maxScroll = content.scrollHeight - content.clientHeight
-    if (last && scrollTop > maxScroll) {
-      const remaining = last.getBoundingClientRect().bottom - anchor.getBoundingClientRect().top
-      last.style.marginBottom = Math.max(0, Math.ceil(content.clientHeight - remaining)) + 'px'
+  const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
+  if (renderedHit !== hit) {
+    if (renderedHit) {
+      const { block } = renderedHit
+      content.children[block].replaceWith(renderBlock(book.blocks[block].text, block, markdown))
     }
-    content.scrollTop = scrollTop
-  } else {
-    content.scrollTop = 0
+    if (hit) {
+      const { block } = hit
+      content.children[block].replaceWith(renderBlock(book.blocks[block].text, block, markdown, hit))
+    }
+    renderedHit = hit
   }
-  const count = Math.ceil(book.blocks.length / pageSize)
-  element('page').textContent = (page + 1) + ' / ' + count
-  element<HTMLButtonElement>('prev').disabled = page === 0
-  element<HTMLButtonElement>('next').disabled = page + 1 === count
+  const target = content.children[index]
+  const anchor = hit ? target?.querySelector('mark') || target : target
+  content.scrollTop = anchor && (index > 0 || hit)
+    ? Math.ceil(content.scrollTop + anchor.getBoundingClientRect().top -
+      content.getBoundingClientRect().top - content.clientTop)
+    : 0
   checkpoint()
 }
 
@@ -294,9 +294,14 @@ async function openBook(id: string) {
   element<HTMLInputElement>('query').value = ''
   element('title').textContent = book.name
   element('empty').hidden = true
-  element('reader').hidden = false
-  element('notebook').hidden = false
-  content.replaceChildren()
+  settingsPanel.hidden = false
+  notebookPanel.hidden = false
+  content.hidden = false
+  renderedHit = undefined
+  const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
+  const blocks = document.createDocumentFragment()
+  book.blocks.forEach(({ text }, index) => blocks.append(renderBlock(text, index, markdown)))
+  content.replaceChildren(blocks)
   navigate(record.position.block)
   startSession()
   paintLibrary()
@@ -307,26 +312,78 @@ function showError(error: unknown) {
 }
 
 const fileInput = element<HTMLInputElement>('file')
+const folderInput = element<HTMLInputElement>('folder')
+const addFolder = element<HTMLButtonElement>('add-folder')
+const folderStatus = element('folder-status')
+
+async function importBook(file: File, name = file.name) {
+  const parsed = await processDocument<{ id: string; blocks: Block[] }>({ kind: 'parse', text: await file.text() })
+  if (library.some(info => info.id === parsed.id)) return { id: parsed.id, added: false }
+  if (!parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
+  await storeBook({ ...parsed, name })
+  const updated = [...library, { id: parsed.id, name }]
+  if (!saveLocal('library', updated)) throw new Error('无法保存书库')
+  library = updated
+  return { id: parsed.id, added: true }
+}
+
+function setImporting(importing: boolean) {
+  fileInput.disabled = importing
+  addFolder.disabled = importing
+}
+
 fileInput.hidden = false
 fileInput.onchange = async () => {
   const file = fileInput.files?.[0]
   fileInput.value = ''
   if (!file) return
   status.textContent = '正在导入…'
+  setImporting(true)
   try {
-    const parsed = await processDocument<{ id: string; blocks: Block[] }>({ kind: 'parse', text: await file.text() })
-    if (!parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
-    if (!library.some(info => info.id === parsed.id)) {
-      await storeBook({ ...parsed, name: file.name })
-      library = [...library, { id: parsed.id, name: file.name }]
-      status.textContent = ''
-      saveLocal('library', library)
-    } else {
-      status.textContent = '这份文档已在书库中。'
-    }
-    await openBook(parsed.id)
+    const { id, added } = await importBook(file)
+    if (added) paintLibrary()
+    status.textContent = added ? '' : '这份文档已在书库中。'
+    await openBook(id)
   } catch (error) {
     showError(error)
+  } finally {
+    setImporting(false)
+  }
+}
+
+addFolder.onclick = () => folderInput.click()
+folderInput.onchange = async () => {
+  const files = Array.from(folderInput.files || [])
+  folderInput.value = ''
+  const documents = files
+    .filter(file => /\.(txt|md|markdown)$/i.test(file.name))
+    .sort((a, b) => a.webkitRelativePath.localeCompare(b.webkitRelativePath, 'zh-CN', { numeric: true }))
+  if (!documents.length) {
+    folderStatus.textContent = '文件夹中没有 TXT 或 Markdown 文档。'
+    return
+  }
+
+  let added = 0
+  let duplicates = 0
+  let failed = 0
+  setImporting(true)
+  try {
+    for (const [index, file] of documents.entries()) {
+      folderStatus.textContent = '正在读取文件 ' + (index + 1) + ' / ' + documents.length + '…'
+      try {
+        const imported = await importBook(file, file.webkitRelativePath || file.name)
+        if (imported.added) added++
+        else duplicates++
+      } catch {
+        failed++
+      }
+    }
+    folderStatus.textContent = '已添加 ' + added + ' 份文档。' +
+      (duplicates ? '已跳过 ' + duplicates + ' 份重复文档。' : '') +
+      (failed ? '有 ' + failed + ' 份文档无法导入。' : '')
+    paintLibrary()
+  } finally {
+    setImporting(false)
   }
 }
 
@@ -345,7 +402,11 @@ element<HTMLFormElement>('search-form').onsubmit = async event => {
     results.replaceChildren(...hits.map(hit => {
       const button = document.createElement('button')
       button.textContent = '第 ' + (hit.block + 1) + ' 段 · ' + hit.preview
-      button.onclick = () => navigate(hit.block, hit)
+      button.onclick = () => {
+        settingsPanel.open = false
+        navigate(hit.block, hit)
+        content.focus({ preventScroll: true })
+      }
       return button
     }))
     if (!hits.length) results.textContent = '未找到匹配内容。'
@@ -433,8 +494,6 @@ element('session').onclick = () => {
   if (session) endSession()
   else startSession()
 }
-element('prev').onclick = () => navigate((page - 1) * pageSize)
-element('next').onclick = () => navigate((page + 1) * pageSize)
 content.onscroll = () => {
   clearTimeout(scrollTimer)
   scrollTimer = window.setTimeout(checkpoint, 120)
