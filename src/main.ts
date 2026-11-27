@@ -1,10 +1,8 @@
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import type { Excerpt, FreeNotePosition, Note, Position, Record, Session } from './sync.js'
+import type { Book, BookInfo, Excerpt, FreeNotePosition, Note, Position, Record, Session } from './sync.js'
 
-type BookInfo = { id: string; name: string }
-type Book = BookInfo & { blocks: Block[]; epub?: Epub }
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
 type EpubBlock = { markers: EpubMarker[]; spans: Epub['spans'] }

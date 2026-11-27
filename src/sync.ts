@@ -1,3 +1,6 @@
+import type { Block } from './document.js'
+import type { Epub } from './epub.js'
+
 export type Position = { block: number; offset: number; chapter?: number }
 export type Session = { start: string; end: string | null; from: Position; to: Position }
 export type Excerpt = { text: string; start: Position; end: Position }
@@ -6,6 +9,10 @@ export type Note = { id: string; updated: string; text: string; at: Position; ex
 // `deleted` holds note ids and session starts; neither can collide with the other.
 export type Record = { position: Position; positionAt: string; sessions: Session[]; notes: Note[]; deleted: string[] }
 export type LastBook = { id: string; at: string }
+// `updated` is only set on copies downloaded from the computer.
+export type BookInfo = { id: string; name: string; updated?: string }
+export type Book = BookInfo & { blocks: Block[]; epub?: Epub }
+export type RemoteBook = { id: string; name: string; updated: string }
 
 const epoch = new Date(0).toISOString()
 const isObject = (value: unknown): value is { [key: string]: any } => typeof value === 'object' && value !== null
@@ -52,4 +59,71 @@ export function mergeRecord(a: Record, b: Record): Record {
 
 export function newerLast(a: LastBook | null, b: LastBook | null) {
   return !a || b && b.at > a.at ? b : a
+}
+
+export class SyncError extends Error {}
+
+export async function encodeBook(book: Book) {
+  if (!book.epub) return book
+  const assets = await Promise.all(book.epub.assets.map(async ([key, blob, width, height]) =>
+    [key, (await blob.bytes()).toBase64(), width, height, blob.type]))
+  return { ...book, epub: { ...book.epub, assets } }
+}
+
+export function decodeBook(data: any): Book {
+  if (!data.epub) return data
+  const assets = data.epub.assets.map(([key, base64, width, height, type]: [string, string, number, number, string]) =>
+    [key, new Blob([Uint8Array.fromBase64(base64)], { type }), width, height])
+  return { ...data, epub: { ...data.epub, assets } }
+}
+
+async function call(path: string, method = 'GET', body?: unknown) {
+  let code = ''
+  try {
+    code = JSON.parse(localStorage.getItem('readtrail.v1.syncCode') ?? '""')
+  } catch {
+    // An unreadable code is the same as no code: the server answers 401.
+  }
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method,
+      headers: { 'X-Reader-Code': code },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch {
+    throw new SyncError('连不上电脑。请确认手机和电脑连着同一个 Wi-Fi，电脑上的阅迹开着。')
+  }
+  if (response.status === 401) throw new SyncError('配对码不对。')
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new SyncError(data?.error ?? '电脑上出错了。')
+  }
+  return response.status === 204 ? null : response.json()
+}
+
+const bookPath = (id: string) => '/api/books/' + encodeURIComponent(id)
+
+export async function listRemote(): Promise<RemoteBook[]> {
+  return (await call('/api/library')).books
+}
+
+export async function downloadBook(id: string) {
+  return decodeBook(await call(bookPath(id)))
+}
+
+export async function uploadBook(book: Book): Promise<string> {
+  return (await call(bookPath(book.id), 'PUT', await encodeBook(book))).updated
+}
+
+export async function deleteRemoteBook(id: string) {
+  await call(bookPath(id), 'DELETE')
+}
+
+export async function exchangeRecord(id: string, record: Record): Promise<Record> {
+  return normalizeRecord(await call('/api/records/' + encodeURIComponent(id), 'POST', record))
+}
+
+export async function exchangeLast(last: LastBook | null): Promise<LastBook | null> {
+  return last ? call('/api/last', 'PUT', last) : call('/api/last')
 }

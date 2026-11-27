@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeRecord, mergeRecord, newerLast } from '../src/sync.ts'
+import { normalizeRecord, mergeRecord, newerLast, encodeBook, decodeBook } from '../src/sync.ts'
 
 const p = block => ({ block, offset: 0 })
 const epoch = new Date(0).toISOString()
@@ -65,4 +65,14 @@ test('newerLast picks the later one and survives null', () => {
   assert.equal(newerLast(y, x), y)
   assert.equal(newerLast(null, x), x)
   assert.equal(newerLast(null, null), null)
+})
+
+test('encodeBook and decodeBook round trip', async () => {
+  const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })
+  const book = { id: 'epub-1', name: 'a.epub', blocks: [{ text: 'x', offset: 0 }],
+    epub: { chapters: [], toc: [], images: [], spans: [], assets: [['img/a.png', blob, 10, 20]] } }
+  const back = decodeBook(JSON.parse(JSON.stringify(await encodeBook(book))))
+  const [key, data, w, h] = back.epub.assets[0]
+  assert.deepEqual([key, w, h, data.type, [...await data.bytes()]], ['img/a.png', 10, 20, 'image/png', [1, 2, 3]])
+  assert.deepEqual(back.blocks, book.blocks)
 })

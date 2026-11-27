@@ -1,3 +1,6 @@
 /.reader-worktrees/
 /.weread-key
 /.weread-key-*
+/data/
+/.sync-code
+/.sync-code-*

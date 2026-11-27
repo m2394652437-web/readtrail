@@ -1,9 +1,11 @@
 import { createServer } from 'node:http'
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { randomInt } from 'node:crypto'
+import { networkInterfaces } from 'node:os'
 import { execFile } from 'node:child_process'
 import { stripTypeScriptTypes } from 'node:module'
 import { createWeReadHandler } from './weread.mjs'
+import { createLibraryHandler, authorized, trustedHost, writeAtomic } from './library.mjs'
 
 const routes = {
   '/': ['index.html', 'text/html'],
@@ -12,6 +14,7 @@ const routes = {
   '/weread.js': ['src/weread.ts', 'text/javascript'],
   '/epub.js': ['src/epub.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
+  '/sync.js': ['src/sync.ts', 'text/javascript'],
 }
 const port = Number(process.env.PORT || 4173)
 const keyFile = new URL('.weread-key', import.meta.url)
@@ -22,16 +25,22 @@ try {
   if (error.code !== 'ENOENT') console.error('无法读取微信读书配置。')
 }
 
+const codeFile = new URL('.sync-code', import.meta.url)
+let code
+try {
+  code = readFileSync(codeFile, 'utf8').trim()
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+if (!code) {
+  const letters = 'abcdefghjkmnpqrstuvwxyz23456789'
+  code = Array.from({ length: 8 }, () => letters[randomInt(letters.length)]).join('')
+  writeAtomic(codeFile, code + '\n', 0o600)
+}
+const handleLibrary = createLibraryHandler({ dir: new URL('data/', import.meta.url), code })
+
 function saveKey(value) {
-  const temporary = new URL('.weread-key-' + randomUUID(), import.meta.url)
-  try {
-    writeFileSync(temporary, value + '\n', { mode: 0o600, flag: 'wx' })
-    renameSync(temporary, keyFile)
-  } finally {
-    try { unlinkSync(temporary) } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
-  }
+  writeAtomic(keyFile, value + '\n', 0o600)
   key = value
 }
 
@@ -101,6 +110,26 @@ function listFonts(response) {
 }
 
 createServer((request, response) => {
+  const path = request.url?.split('?')[0] ?? ''
+  if (path.startsWith('/api/')) {
+    const send = (status, data) => response.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    }).end(JSON.stringify(data))
+    if (!trustedHost(request.headers.host)) {
+      send(403, { error: '请用 IP 地址访问阅迹。' })
+      return
+    }
+    if (/^\/api\/(library|last)$|^\/api\/(books|records)\//.test(path)) {
+      void handleLibrary(request, response)
+      return
+    }
+    // Passing undefined as the header makes only loopback addresses pass.
+    if (!authorized(request.socket.remoteAddress, undefined, code)) {
+      send(403, { error: '只能在电脑上使用。' })
+      return
+    }
+  }
   if (request.url === '/api/fonts') {
     listFonts(response)
     return
@@ -126,6 +155,10 @@ createServer((request, response) => {
   const source = readFileSync(new URL(file, import.meta.url), 'utf8')
   response.writeHead(200, { 'Content-Type': type + '; charset=utf-8' })
   response.end(file.endsWith('.ts') ? stripTypeScriptTypes(source) : source)
-}).listen(port, '127.0.0.1', () => {
-  console.log('阅读器已启动 · http://127.0.0.1:' + (process.env.PORT || 4173))
+}).listen(port, process.env.HOST || '0.0.0.0', () => {
+  console.log('阅读器已启动 · http://127.0.0.1:' + port)
+  for (const address of Object.values(networkInterfaces()).flat()) {
+    if (address.family === 'IPv4' && !address.internal) console.log('手机访问 · http://' + address.address + ':' + port)
+  }
+  console.log('手机配对码：' + code)
 })
