@@ -1514,16 +1514,14 @@ function pointsAtText(x: number, y: number) {
   return false
 }
 
-content.addEventListener('contextmenu', event => {
-  if (!book) return
+function openSelectionMenu(x: number, y: number, button: number) {
+  if (!book) return false
   const selected = readSelection()
   const range = selected && getSelection()?.getRangeAt(0)
-  const { clientX: x, clientY: y } = event
-  const onSelection = range && (event.button !== 2 ||
+  const onSelection = range && (button !== 2 ||
     Array.from(range.getClientRects()).some(rect => containsPoint(rect, x, y)))
-  if (!onSelection && (event.button !== 2 || pointsAtText(x, y) ||
-      (event.target instanceof Element && event.target.closest('img, a, button')))) return
-  event.preventDefault()
+  const target = document.elementFromPoint(x, y)
+  if (!onSelection && (button !== 2 || pointsAtText(x, y) || target?.closest('img, a, button'))) return false
   menuExcerpt = onSelection ? selected : undefined
   menuRange = onSelection ? range.cloneRange() : undefined
   const viewport = content.getBoundingClientRect()
@@ -1537,6 +1535,28 @@ content.addEventListener('contextmenu', event => {
   selectionActions.showPopover()
   positionSelectionActions()
   selectionActions.querySelector<HTMLButtonElement>('button:not([hidden])')?.focus({ preventScroll: true })
+  return true
+}
+
+const touch = matchMedia('(pointer: coarse)').matches
+let selectionTimer: ReturnType<typeof setTimeout> | undefined
+
+// Touch screens: long press selects text natively, so show the menu once the selection settles.
+// Closing is left to the popover's light dismiss, so a tap on a menu button never loses the menu first.
+if (touch) document.addEventListener('selectionchange', () => {
+  clearTimeout(selectionTimer)
+  selectionTimer = setTimeout(() => {
+    const selection = getSelection()
+    if (!selection || selection.isCollapsed || !content.contains(selection.anchorNode)) return
+    const rects = selection.getRangeAt(0).getClientRects()
+    const last = rects[rects.length - 1]
+    if (last) openSelectionMenu(last.right - 1, last.bottom - 1, 2)
+  }, 500)
+})
+
+content.addEventListener('contextmenu', event => {
+  if (touch) return
+  if (openSelectionMenu(event.clientX, event.clientY, event.button)) event.preventDefault()
 })
 
 freeNoteAction.onclick = () => {
