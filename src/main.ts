@@ -1,7 +1,7 @@
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { deleteRemoteBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type Session } from './sync.js'
+import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
@@ -632,6 +632,95 @@ async function syncAll() {
   await syncLast()
 }
 
+const syncButton = element<HTMLButtonElement>('sync')
+const syncStatus = element('sync-status')
+const downloadButton = element<HTMLButtonElement>('download-books')
+let remoteBooks: RemoteBook[] = []
+
+function paintSyncStatus() {
+  const last = readLocal<string | null>('lastSync', null)
+  syncStatus.textContent = last ? '上次同步：' + new Date(last).toLocaleString() : '还没同步过'
+}
+
+// Books the phone lacks, or has an older copy of.
+function paintRemoteBooks() {
+  const shown = remoteBooks.filter(remote => {
+    const local = library.find(info => info.id === remote.id)
+    return !local || (local.updated ?? '') < remote.updated
+  })
+  element('remote-books').replaceChildren(...shown.map(remote => {
+    const label = document.createElement('label')
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.value = remote.id
+    box.onchange = () => {
+      downloadButton.disabled = !element('remote-books').querySelector('input:checked')
+    }
+    label.append(box, remote.name + (library.some(info => info.id === remote.id) ? '（电脑上有新版本）' : ''))
+    return label
+  }))
+  element('remote-library').hidden = !shown.length
+  downloadButton.disabled = true
+}
+
+async function syncPhone() {
+  syncButton.disabled = true
+  syncStatus.textContent = '正在同步…'
+  try {
+    const before = book && record.positionAt
+    try {
+      await syncAll()
+    } catch (error) {
+      if (!(error instanceof SyncError) || error.message !== '配对码不对。') throw error
+      const code = window.prompt('输入电脑终端里显示的配对码')?.trim()
+      if (!code) throw error
+      saveLocal('syncCode', code)
+      await syncAll()
+    }
+    remoteBooks = await listRemote()
+    saveLocal('lastSync', new Date().toISOString())
+    paintSyncStatus()
+    paintRemoteBooks()
+    // A manual sync means "take me to where I last read", on whichever device that was.
+    const last = readLast()
+    if (last && last.id !== book?.id) await openBook(last.id)
+    else if (book && record.positionAt !== before) restorePosition(record.position)
+  } catch (error) {
+    syncStatus.textContent = error instanceof Error ? error.message : String(error)
+  } finally {
+    syncButton.disabled = false
+  }
+}
+
+syncButton.onclick = () => void syncPhone()
+downloadButton.onclick = async () => {
+  const ids = Array.from(element('remote-books').querySelectorAll<HTMLInputElement>('input:checked'), box => box.value)
+  downloadButton.disabled = syncButton.disabled = true
+  let failed = 0
+  for (const [index, id] of ids.entries()) {
+    syncStatus.textContent = '正在下载 ' + (index + 1) + ' / ' + ids.length + '…'
+    try {
+      const remote = remoteBooks.find(item => item.id === id)!
+      await storeBook(await downloadBook(id))
+      const entry = { id, name: remote.name, updated: remote.updated }
+      const updated = library.some(info => info.id === id)
+        ? library.map(info => info.id === id ? entry : info)
+        : [...library, entry]
+      if (!saveLocal('library', updated)) throw new Error('无法保存书架')
+      library = updated
+      await syncRecord(id)
+      if (book?.id === id) await openBook(id, true)
+    } catch {
+      failed++
+    }
+  }
+  syncStatus.textContent = failed ? '有 ' + failed + ' 本没下载成功。' : '已下载 ' + ids.length + ' 本。'
+  syncButton.disabled = false
+  paintLibrary()
+  paintRemoteBooks()
+  const last = readLast()
+  if (last && last.id !== book?.id) await openBook(last.id).catch(showError)
+}
 // One upload at a time, so importing a folder does not hold every encoded book in memory at once.
 let uploading = Promise.resolve()
 function queueUpload(stored: Book) {
@@ -1060,9 +1149,19 @@ const addFolder = element<HTMLButtonElement>('add-folder')
 const folderStatus = element('folder-status')
 
 async function removeBook(info: BookInfo) {
-  if (fileInput.disabled || !window.confirm('从本地书架删除「' + info.name + '」？原文件、阅读记录和笔记会保留。')) return
+  if (fileInput.disabled || !window.confirm(onComputer
+    ? '从本地书架删除「' + info.name + '」？原文件、阅读记录和笔记会保留。'
+    : '从手机删除「' + info.name + '」？阅读记录和笔记已同步到电脑。')) return
   setLibraryBusy(true)
   try {
+    if (!onComputer) {
+      try {
+        await syncRecord(info.id)
+      } catch (error) {
+        status.textContent = '没同步成功，先不删：' + (error instanceof Error ? error.message : String(error))
+        return
+      }
+    }
     const db = await database
     const previous = library
     const updated = library.filter(item => item.id !== info.id)
@@ -2093,6 +2192,13 @@ if (/^#[\da-f]{6}$/i.test(savedUnderlineColor)) {
   underlineColor.value = savedUnderlineColor
   content.style.setProperty('--reader-underline-color', underlineColor.value)
 }
+if (!onComputer) {
+  element('sync-bar').hidden = false
+  fileInput.closest('label')!.hidden = true
+  addFolder.hidden = true
+  paintSyncStatus()
+}
+
 void (async () => {
   if (onComputer) await syncLast().catch(showError)
   const last = readLast()

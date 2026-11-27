@@ -134,6 +134,15 @@
         <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
         <button id="add-folder" type="button">添加文件夹</button>
       </div>
+      <div id="sync-bar" hidden>
+        <button id="sync" type="button">同步</button>
+        <span id="sync-status" role="status"></span>
+      </div>
+      <section id="remote-library" hidden aria-labelledby="remote-library-title">
+        <h3 id="remote-library-title">电脑书库</h3>
+        <div id="remote-books"></div>
+        <button id="download-books" type="button" disabled>下载所选</button>
+      </section>
       <input id="folder" type="file" webkitdirectory multiple hidden>
       <p id="folder-status" role="status"></p>
       <div id="books" class="shelf-grid"></div>

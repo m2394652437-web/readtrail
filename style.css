@@ -254,6 +254,12 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .library-imports > :first-child { margin-right: auto; border-color: transparent; background: transparent; color: var(--ink-2); padding-inline: 0; }
 .library-imports > :first-child:hover { color: var(--accent); background: transparent; }
 .library-imports > :first-child::after { content: ' →'; }
+#sync-bar { display: flex; align-items: center; gap: .75rem; padding: 1rem 0; border-bottom: 1px solid var(--line); }
+#sync-status { color: var(--ink-2); font-size: .875rem; }
+#remote-library { padding: 1rem 0; border-bottom: 1px solid var(--line); }
+#remote-library h3 { margin: 0 0 .75rem; font-size: 1rem; }
+#remote-books { display: grid; gap: .5rem; margin-bottom: .75rem; }
+#remote-books label { display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; overflow-wrap: anywhere; }
 #folder-status { margin: .75rem auto 0; color: var(--ink-2); font-size: .875rem; overflow-wrap: anywhere; }
 .shelf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(7rem, 10vw, 9rem)), 1fr)); gap: 2.25rem clamp(1rem, 2.8vw, 2.5rem); margin: 2rem auto 0; }
 .shelf-grid > button { display: flex; flex-direction: column; align-items: stretch; gap: .35rem; min-width: 0; max-width: 10rem; width: 100%; justify-self: center; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; overflow-wrap: anywhere; }
