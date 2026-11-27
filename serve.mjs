@@ -8,6 +8,7 @@ const routes = {
   '/style.css': ['style.css', 'text/css'],
   '/main.js': ['src/main.ts', 'text/javascript'],
   '/weread.js': ['src/weread.ts', 'text/javascript'],
+  '/epub.js': ['src/epub.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
 }
 const handleWeRead = createWeReadHandler({ key: process.env.WEREAD_API_KEY })
