@@ -4,51 +4,81 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>阅迹 · 本地阅读器</title>
+  <meta name="reader-build" content="weread">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/main.js"></script>
+  <script type="module" src="/weread.js"></script>
 </head>
 <body>
   <header class="top">
     <strong class="brand">阅迹</strong>
-    <details name="reader-panels" id="library" class="panel">
-      <summary class="button">书库</summary>
-      <aside class="panel-body" aria-label="书库">
-        <button id="add-folder" type="button">添加文件夹</button>
-        <input id="folder" type="file" webkitdirectory multiple hidden>
-        <p id="folder-status" role="status"></p>
-        <div id="books"></div>
-      </aside>
-    </details>
-    <details name="reader-panels" id="settings" class="panel" hidden>
-      <summary class="button">阅读设置</summary>
-      <section class="panel-body" aria-label="阅读设置">
-        <h1 id="title"></h1>
-        <div class="toolbar">
-          <button id="session"></button><span id="progress"></span>
-          <button id="smaller" aria-label="缩小字号">A−</button><button id="larger" aria-label="放大字号">A+</button>
-        </div>
-        <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
-        <div id="results"></div>
-      </section>
-    </details>
-    <details name="reader-panels" id="notebook" class="panel" hidden>
-      <summary class="button">摘录与笔记</summary>
-      <aside class="panel-body" aria-label="摘录与笔记">
-        <button id="capture">摘录选中文字</button>
-        <blockquote id="quote" hidden></blockquote>
-        <label for="note">笔记</label><textarea id="note" rows="4" placeholder="记录理解或想问 AI 的问题"></textarea>
-        <button id="save-note">保存笔记</button>
-        <div id="notes"></div>
-        <h2>阅读记录</h2><div id="history"></div>
-        <button id="export" class="primary">导出 Markdown</button>
-      </aside>
-    </details>
-    <label class="button primary import">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,.markdown" hidden></label>
+    <nav class="source-switch" aria-label="书籍来源">
+      <button id="source-local" aria-pressed="true">本地书库</button>
+      <button id="source-weread" aria-pressed="false">微信读书</button>
+    </nav>
+    <div id="local-controls">
+      <details name="reader-panels" id="library" class="panel">
+        <summary class="button">书库</summary>
+        <aside class="panel-body" aria-label="书库">
+          <button id="add-folder" type="button">添加文件夹</button>
+          <input id="folder" type="file" webkitdirectory multiple hidden>
+          <p id="folder-status" role="status"></p>
+          <div id="books"></div>
+        </aside>
+      </details>
+      <details name="reader-panels" id="settings" class="panel" hidden>
+        <summary class="button">阅读设置</summary>
+        <section class="panel-body" aria-label="阅读设置">
+          <h1 id="title"></h1>
+          <div class="toolbar">
+            <button id="session"></button><span id="progress"></span>
+            <button id="smaller" aria-label="缩小字号">A−</button><button id="larger" aria-label="放大字号">A+</button>
+          </div>
+          <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
+          <div id="results"></div>
+        </section>
+      </details>
+      <details name="reader-panels" id="notebook" class="panel" hidden>
+        <summary class="button">摘录与笔记</summary>
+        <aside class="panel-body" aria-label="摘录与笔记">
+          <button id="capture">摘录选中文字</button>
+          <blockquote id="quote" hidden></blockquote>
+          <label for="note">笔记</label><textarea id="note" rows="4" placeholder="记录理解或想问 AI 的问题"></textarea>
+          <button id="save-note">保存笔记</button>
+          <div id="notes"></div>
+          <h2>阅读记录</h2><div id="history"></div>
+          <button id="export" class="primary">导出 Markdown</button>
+        </aside>
+      </details>
+      <label class="button primary import">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,.markdown" hidden></label>
+    </div>
   </header>
-  <main>
+  <main id="local-layout">
     <p id="status" role="status"></p>
     <section id="empty"><h1>开始阅读</h1><p>导入本地文档，下次可以从上次的位置继续。</p></section>
     <article id="content" tabindex="0" aria-label="正文" hidden></article>
   </main>
+  <section id="weread-layout" class="layout" hidden>
+    <aside class="library">
+      <h2>微信读书书架</h2>
+      <button id="weread-refresh">刷新书架</button>
+      <div id="weread-books"></div>
+    </aside>
+    <main>
+      <p id="weread-status" role="status"></p>
+      <section id="weread-book" hidden>
+        <h1 id="weread-title"></h1>
+        <p id="weread-author"></p>
+        <div class="toolbar">
+          <a id="weread-link" class="button primary" target="_blank" rel="noopener noreferrer" hidden></a>
+          <button id="weread-sync">同步进度和笔记</button>
+          <button id="weread-export" disabled>导出 Markdown</button>
+        </div>
+        <p id="weread-progress"></p>
+        <h2>划线与笔记</h2>
+        <div id="weread-notes"></div>
+      </section>
+    </main>
+  </section>
 </body>
 </html>

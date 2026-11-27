@@ -44,3 +44,16 @@ blockquote { margin: .6rem 0; padding-left: .7rem; border-left: 3px solid #8e9c7
 #notes, #history { max-height: 19rem; overflow: auto; }
 #notes p, #history p { padding: .45rem 0; margin: .4rem 0; border-bottom: 1px solid #dedccf; white-space: pre-wrap; overflow-wrap: anywhere; }
 #export { margin-top: .65rem; }
+
+[hidden] { display: none !important; }
+#local-controls { display: contents; }
+.source-switch { display: flex; gap: .4rem; }
+.source-switch [aria-pressed="true"] { color: white; background: #33533e; border-color: #33533e; }
+#weread-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(13rem, 20%) minmax(0, 1fr); gap: clamp(1rem, 3vw, 3rem); padding: 1rem clamp(.75rem, 3vw, 3rem); overflow: auto; }
+#weread-layout > main { display: block; }
+@media (max-width: 600px) { #weread-layout { display: block; } #weread-books { max-height: 30vh; } }
+#weread-books { margin-top: .65rem; max-height: 70vh; overflow: auto; }
+#weread-books button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; margin-bottom: .35rem; }
+#weread-status:empty { display: none; }
+#weread-link { text-decoration: none; }
+#weread-notes p { white-space: pre-wrap; overflow-wrap: anywhere; }

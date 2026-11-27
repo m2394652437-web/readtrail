@@ -1,14 +1,25 @@
 import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
+import { createWeReadHandler } from './weread.mjs'
 
 const routes = {
   '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
   '/main.js': ['src/main.ts', 'text/javascript'],
+  '/weread.js': ['src/weread.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
 }
+const handleWeRead = createWeReadHandler({ key: process.env.WEREAD_API_KEY })
 createServer((request, response) => {
+  if (request.url?.startsWith('/api/weread/')) {
+    if (request.method !== 'GET') {
+      response.writeHead(405, { Allow: 'GET' }).end()
+      return
+    }
+    void handleWeRead(request.url, response)
+    return
+  }
   const route = Object.hasOwn(routes, request.url) && routes[request.url]
   if (!route) {
     response.writeHead(404).end()
