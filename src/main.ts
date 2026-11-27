@@ -1,3 +1,4 @@
+import { readEpub } from './epub.js'
 import type { Block, Hit } from './document.js'
 
 type Position = { block: number; offset: number }
@@ -317,7 +318,10 @@ const addFolder = element<HTMLButtonElement>('add-folder')
 const folderStatus = element('folder-status')
 
 async function importBook(file: File, name = file.name) {
-  const parsed = await processDocument<{ id: string; blocks: Block[] }>({ kind: 'parse', text: await file.text() })
+  const epub = /\.epub$/i.test(file.name)
+  const text = epub ? await readEpub(file) : await file.text()
+  const parsed = await processDocument<{ id: string; blocks: Block[] }>({ kind: 'parse', text })
+  if (epub) parsed.id = 'epub-' + parsed.id
   if (library.some(info => info.id === parsed.id)) return { id: parsed.id, added: false }
   if (!parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
   await storeBook({ ...parsed, name })
@@ -356,10 +360,10 @@ folderInput.onchange = async () => {
   const files = Array.from(folderInput.files || [])
   folderInput.value = ''
   const documents = files
-    .filter(file => /\.(txt|md|markdown)$/i.test(file.name))
+    .filter(file => /\.(txt|md|markdown|epub)$/i.test(file.name))
     .sort((a, b) => a.webkitRelativePath.localeCompare(b.webkitRelativePath, 'zh-CN', { numeric: true }))
   if (!documents.length) {
-    folderStatus.textContent = '文件夹中没有 TXT 或 Markdown 文档。'
+    folderStatus.textContent = '文件夹中没有 TXT、Markdown 或 EPUB 文档。'
     return
   }
 
