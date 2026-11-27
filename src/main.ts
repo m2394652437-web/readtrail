@@ -126,11 +126,29 @@ function paintProgress() {
   element('progress').textContent = '约 ' + positionPercentage(record.position) + '% · 第 ' + (record.position.block + 1) + ' 段'
 }
 
+const historyDate = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: 'long', day: 'numeric',
+})
+const historyTime = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+
+function historyTimeLabel(item: Session) {
+  const start = new Date(item.start)
+  const date = historyDate.format(start)
+  const startLabel = date + ' ' + historyTime.format(start)
+  if (!item.end) return startLabel + ' · ' + (item === session ? '阅读中' : '结束时间缺失')
+
+  const end = new Date(item.end)
+  const endDate = historyDate.format(end)
+  const endTime = historyTime.format(end)
+  return startLabel + ' 至 ' + (endDate === date ? endTime : endDate + ' ' + endTime)
+}
+
 function paintSidebar() {
   element('history').replaceChildren(...record.sessions.slice().reverse().map(item => {
     const row = document.createElement('p')
-    row.textContent = new Date(item.start).toLocaleString() + ' → ' +
-      (item.end ? new Date(item.end).toLocaleString() : item === session ? '阅读中' : '结束时间缺失') +
+    row.textContent = historyTimeLabel(item) +
       '\n' + positionLabel(item.from) + ' → ' + positionLabel(item.to)
     return row
   }))
