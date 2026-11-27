@@ -10,62 +10,196 @@
   <script type="module" src="/weread.js"></script>
 </head>
 <body>
-  <header class="top">
+  <header id="reader-header" class="top">
     <strong class="brand">阅迹</strong>
-    <nav class="source-switch" aria-label="书籍来源">
-      <button id="source-local" aria-pressed="true">本地书库</button>
-      <button id="source-weread" aria-pressed="false">微信读书</button>
-    </nav>
-    <div id="local-controls">
-      <details name="reader-panels" id="library" class="panel">
-        <summary class="button">书库</summary>
-        <aside class="panel-body" aria-label="书库">
-          <div class="library-imports">
-            <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
-            <button id="add-folder" type="button">添加文件夹</button>
-          </div>
-          <input id="folder" type="file" webkitdirectory multiple hidden>
-          <p id="folder-status" role="status"></p>
-          <div id="books"></div>
-        </aside>
-      </details>
+    <div id="reader-controls">
+      <button id="library" type="button" aria-expanded="false" aria-controls="local-library-sidebar">书架</button>
       <details name="reader-panels" id="settings" class="panel" hidden>
         <summary class="button">阅读设置</summary>
-        <section class="panel-body" aria-label="阅读设置">
-          <h1 id="title"></h1>
+        <section class="panel-body reading-sidebar" aria-label="阅读设置">
+          <div class="reading-sidebar-scroll">
+            <h1 id="title"></h1>
+            <div class="toolbar">
+              <span id="progress"></span>
+              <button id="smaller" aria-label="缩小字号">A−</button><button id="larger" aria-label="放大字号">A+</button>
+            </div>
+            <div class="toolbar">
+              <label for="theme">外观</label>
+              <select id="theme">
+                <option value="" selected>跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            </div>
+            <div class="toolbar">
+              <label for="line-spacing">行间距</label>
+              <select id="line-spacing">
+                <option value="1.5">紧凑</option>
+                <option value="1.85" selected>标准</option>
+                <option value="2.2">宽松</option>
+                <option value="2.5">更宽松</option>
+              </select>
+            </div>
+            <div class="toolbar">
+              <label for="reading-font">字体</label>
+              <select id="reading-font">
+                <option value="var(--serif)" selected>宋体</option>
+                <option value="var(--ui-font)">黑体</option>
+                <option value="'LXGW WenKai', 'LXGW WenKai Mono', 'Kaiti SC', STKaiti, KaiTi, serif">楷体</option>
+                <option value="local">本机字体…</option>
+              </select>
+            </div>
+            <div class="toolbar">
+              <label for="underline-color">下划线颜色</label>
+              <input id="underline-color" type="color" value="#2563eb">
+            </div>
           <div class="toolbar">
-            <button id="session"></button><span id="progress"></span>
-            <button id="smaller" aria-label="缩小字号">A−</button><button id="larger" aria-label="放大字号">A+</button>
+            <label for="reading-width">阅读区宽度</label>
+            <select id="reading-width">
+              <option value="48rem">窄</option>
+              <option value="60rem">适中</option>
+              <option value="70rem" selected>标准</option>
+              <option value="88rem">宽</option>
+            </select>
           </div>
           <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
-          <div id="results"></div>
+            <div id="results"></div>
+          </div>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读设置宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读设置高度"></button>
         </section>
       </details>
+      <details name="reader-panels" id="epub-navigation" class="panel" hidden>
+        <summary class="button">目录</summary>
+        <nav class="panel-body reading-sidebar" aria-label="章节目录">
+          <div class="reading-sidebar-scroll">
+            <div class="toolbar">
+              <button id="previous-chapter">上一章</button>
+              <button id="next-chapter">下一章</button>
+            </div>
+            <div id="epub-toc" class="epub-links"></div>
+            <details id="epub-pages" hidden>
+              <summary>原书页码</summary>
+              <div class="epub-links"></div>
+            </details>
+            <details id="epub-landmarks" hidden>
+              <summary>书内导航</summary>
+              <div class="epub-links"></div>
+            </details>
+          </div>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整章节目录宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整章节目录高度"></button>
+        </nav>
+      </details>
       <details name="reader-panels" id="notebook" class="panel" hidden>
-        <summary class="button">摘录与笔记</summary>
-        <aside class="panel-body" aria-label="摘录与笔记">
-          <button id="capture">摘录选中文字</button>
-          <blockquote id="quote" hidden></blockquote>
-          <label for="note">笔记</label><textarea id="note" rows="4" placeholder="记录理解或想问 AI 的问题"></textarea>
-          <button id="save-note">保存笔记</button>
-          <div id="notes"></div>
-          <h2>阅读记录</h2><div id="history"></div>
-          <button id="export" class="primary">导出 Markdown</button>
+        <summary class="button">笔记与画线</summary>
+        <aside class="panel-body reading-sidebar" aria-label="笔记与画线">
+          <div class="reading-sidebar-scroll">
+            <div class="toolbar">
+              <button type="button" id="export" class="primary">导出 Markdown</button>
+              <button type="button" id="notes-select">删除记录</button>
+              <button type="button" id="notes-delete" hidden>删除所选</button>
+              <button type="button" id="notes-cancel" hidden>取消</button>
+            </div>
+            <div id="notes"></div>
+          </div>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整笔记与画线宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整笔记与画线高度"></button>
+        </aside>
+      </details>
+      <details name="reader-panels" id="reading-history" class="panel" hidden>
+        <summary class="button">阅读记录</summary>
+        <aside class="panel-body reading-sidebar" aria-label="阅读记录">
+          <div class="reading-sidebar-scroll">
+            <div class="toolbar">
+              <button type="button" id="history-select">删除记录</button>
+              <button type="button" id="history-delete" hidden>删除所选</button>
+              <button type="button" id="history-cancel" hidden>取消</button>
+            </div>
+            <div id="history"></div>
+          </div>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读记录宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读记录高度"></button>
         </aside>
       </details>
     </div>
   </header>
-  <main id="local-layout">
-    <p id="status" role="status"></p>
-    <section id="empty"><h1>开始阅读</h1><p>导入本地文档，下次可以从上次的位置继续。</p></section>
-    <article id="content" tabindex="0" aria-label="正文" hidden></article>
-  </main>
-  <section id="weread-layout" class="layout" hidden>
-    <aside class="library">
-      <h2>微信读书书架</h2>
-      <button id="weread-refresh">刷新书架</button>
-      <div id="weread-books"></div>
-    </aside>
+  <div id="local-layout" class="source-layout">
+    <section class="bookshelf" id="local-library-sidebar" aria-labelledby="local-library-title" hidden>
+      <div class="library-heading">
+        <h2 id="local-library-title">书架</h2>
+      </div>
+      <div class="library-imports">
+        <button id="sidebar-source-weread" type="button">切换到微信读书</button>
+        <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
+        <button id="add-folder" type="button">添加文件夹</button>
+      </div>
+      <div id="sync-bar" hidden>
+        <button id="sync" type="button">同步</button>
+        <span id="sync-status" role="status"></span>
+      </div>
+      <section id="remote-library" hidden aria-labelledby="remote-library-title">
+        <h3 id="remote-library-title">电脑书库</h3>
+        <div id="remote-books"></div>
+        <button id="download-books" type="button" disabled>下载所选</button>
+      </section>
+      <input id="folder" type="file" webkitdirectory multiple hidden>
+      <p id="folder-status" role="status"></p>
+      <div id="books" class="shelf-grid"></div>
+      <div id="book-actions" popover>
+        <button id="remove-book" type="button">删除</button>
+      </div>
+    </section>
+    <main>
+      <p id="status" role="status"></p>
+      <section id="empty"><h1>开始阅读</h1><p>在书架打开或导入本地文档。</p></section>
+      <div class="reading-area">
+        <article id="content" tabindex="0" aria-label="正文" hidden></article>
+        <div id="scroll-thumb" aria-hidden="true"></div>
+        <div id="margin-notes" hidden>
+          <div id="margin-note-track">
+            <form id="note-editor" aria-labelledby="note-editor-label" hidden>
+              <label id="note-editor-label" for="note-editor-text">做笔记</label>
+              <textarea id="note-editor-text" rows="5" spellcheck="false" placeholder="写下你的笔记"></textarea>
+              <div class="note-editor-actions">
+                <button id="note-editor-delete" type="button" hidden>删除笔记</button>
+                <button id="note-editor-cancel" type="button">取消</button>
+                <button type="submit" class="primary">保存笔记</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+      <div id="selection-actions" popover aria-label="正文操作">
+        <button id="selection-free-note" type="button" hidden><span aria-hidden="true">✎</span>添加自由便签</button>
+        <button id="selection-note" type="button"><span aria-hidden="true">✎</span>做笔记</button>
+        <button id="selection-underline" type="button"><span class="selection-line-icon" aria-hidden="true">A</span>画线</button>
+        <button id="selection-remove-underline" type="button" hidden><span class="selection-line-icon selection-line-remove" aria-hidden="true">A</span>删除画线</button>
+      </div>
+    </main>
+  </div>
+  <div id="weread-layout" class="source-layout" hidden>
+    <section class="bookshelf" id="weread-library-sidebar" aria-labelledby="weread-library-title" hidden>
+      <div class="library-heading">
+        <h2 id="weread-library-title">微信读书</h2>
+      </div>
+      <div class="library-imports">
+        <button id="sidebar-source-local" type="button">切换到本地书架</button>
+        <button id="weread-refresh" type="button">刷新书架</button>
+      </div>
+      <details id="weread-settings">
+        <summary>API Key 设置</summary>
+        <form id="weread-key-form">
+          <label for="weread-key">微信读书 API Key</label>
+          <input id="weread-key" type="password" placeholder="wrk-…" required autocomplete="off" maxlength="516">
+          <a href="https://weread.qq.com/r/weread-skills" target="_blank" rel="noopener noreferrer">获取 API Key</a>
+          <button type="submit">保存</button>
+          <p id="weread-key-status" role="status"></p>
+        </form>
+      </details>
+      <p id="weread-shelf-status" role="status"></p>
+      <div id="weread-books" class="shelf-grid"></div>
+    </section>
     <main>
       <p id="weread-status" role="status"></p>
       <section id="weread-book" hidden>
@@ -81,6 +215,14 @@
         <div id="weread-notes"></div>
       </section>
     </main>
-  </section>
+  </div>
+  <dialog id="epub-note" aria-labelledby="epub-note-title">
+    <h2 id="epub-note-title">注释</h2>
+    <p id="epub-note-text"></p>
+    <form method="dialog" class="toolbar">
+      <button autofocus>返回正文</button>
+      <button type="button" id="epub-note-jump">跳到注释位置</button>
+    </form>
+  </dialog>
 </body>
 </html>
