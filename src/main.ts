@@ -590,6 +590,7 @@ function saveRecord(sync = onComputer) {
     syncTimers.set(id, setTimeout(() => {
       syncTimers.delete(id)
       void syncRecord(id).catch(showError)
+      void syncLast().catch(showError)
     }, 3000))
   }
   return saved
@@ -1155,6 +1156,8 @@ async function removeBook(info: BookInfo) {
   setLibraryBusy(true)
   try {
     if (!onComputer) {
+      // End the running session first so its end time reaches the computer.
+      if (book?.id === info.id) endSession()
       try {
         await syncRecord(info.id)
       } catch (error) {
@@ -2185,7 +2188,18 @@ document.addEventListener('click', event => {
 }, { capture: true })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) checkpoint()
+  else if (onComputer && book) void catchUp(book.id).catch(showError)
 })
+
+// Back at the computer: pick up what the phone read meanwhile, before a scroll here stamps an old position as new.
+async function catchUp(id: string) {
+  const before = record.positionAt
+  await syncRecord(id)
+  await syncLast()
+  const last = readLast()
+  if (last && last.id !== book?.id) await openBook(last.id)
+  else if (book?.id === id && record.positionAt !== before) restorePosition(record.position)
+}
 paintLibrary()
 resizeFont(0)
 const savedLineSpacing = readLocal('lineSpacing', lineSpacing.value)

@@ -121,6 +121,11 @@ createServer((request, response) => {
       send(403, { error: '请用 IP 地址访问阅迹。' })
       return
     }
+    // Other websites open in the computer's browser must not reach the API through loopback.
+    if (request.headers.origin && request.headers.origin !== 'http://' + request.headers.host) {
+      send(403, { error: '只能从阅迹页面访问。' })
+      return
+    }
     if (/^\/api\/(library|last)$|^\/api\/(books|records)\//.test(path)) {
       void handleLibrary(request, response)
       return
