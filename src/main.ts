@@ -1,7 +1,7 @@
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import type { Book, BookInfo, Excerpt, FreeNotePosition, Note, Position, Record, Session } from './sync.js'
+import { normalizeRecord, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
@@ -438,9 +438,12 @@ historyDelete.onclick = () => {
   if (!window.confirm('删除所选的 ' + selection.size + ' 条阅读记录？' +
     (endsSession ? '本次阅读也会结束。' : ''))) return
   const previous = record.sessions
+  const deleted = record.deleted
   record.sessions = previous.filter(entry => !selection.has(entry))
+  record.deleted = [...deleted, ...[...selection].map(entry => entry.start)]
   if (!saveRecord()) {
     record.sessions = previous
+    record.deleted = deleted
     return
   }
   if (endsSession) session = undefined
@@ -564,6 +567,15 @@ function qualifiesForHistory(item: Session) {
   return end - Date.parse(item.start) >= 10 * 60 * 1000
 }
 
+function readLast(): LastBook | null {
+  const last = readLocal<LastBook | string | null>('lastBook', null)
+  return typeof last === 'string' ? { id: last, at: new Date(0).toISOString() } : last
+}
+
+function saveLast(id: string | null) {
+  saveLocal('lastBook', id && { id, at: new Date().toISOString() })
+}
+
 function saveRecord() {
   if (!book) return
   const sessions = session && !qualifiesForHistory(session)
@@ -599,7 +611,13 @@ function currentPosition(top = content.getBoundingClientRect().top + content.cli
 function checkpoint() {
   if (!book || element('local-layout').hidden) return
   clearTimeout(scrollTimer)
-  record.position = currentPosition()
+  const position = currentPosition()
+  // Only a real move counts, so restoring a book on open does not make it the latest read.
+  if (position.block !== record.position.block || position.offset !== record.position.offset) {
+    record.positionAt = new Date().toISOString()
+    saveLast(book.id)
+  }
+  record.position = position
   if (session) session.to = record.position
   saveRecord()
   paintProgress()
@@ -949,9 +967,9 @@ async function openBook(id: string, refresh = false) {
   selectedHistory = undefined
   prepareEpub(book)
   selectedNotes = undefined
-  record = readLocal<Record>('record.' + id, { position: origin, sessions: [], notes: [] })
+  record = normalizeRecord(readLocal('record.' + id, null))
   rebuildUnderlines()
-  saveLocal('lastBook', id)
+  if (readLast()?.id !== id) saveLast(id)
   resetSelectionMenu()
   results.replaceChildren()
   element<HTMLInputElement>('query').value = ''
@@ -1004,7 +1022,7 @@ async function removeBook(info: BookInfo) {
       saveLocal('library', previous)
       throw error
     }
-    if (readLocal<string | null>('lastBook', null) === info.id) saveLocal('lastBook', null)
+    if (readLast()?.id === info.id) saveLast(null)
     if (book?.id === info.id) {
       endSession()
       closeNoteEditor()
@@ -1214,9 +1232,12 @@ function renderExcerptBlocks({ start, end }: Excerpt) {
 
 function removeNotes(selection: Set<Note>) {
   const previous = record.notes
+  const deleted = record.deleted
   record.notes = previous.filter(item => !selection.has(item))
+  record.deleted = [...deleted, ...[...selection].map(item => item.id)]
   if (!saveRecord()) {
     record.notes = previous
+    record.deleted = deleted
     return false
   }
   if (editingMarginNote && selection.has(editingMarginNote)) closeNoteEditor()
@@ -1253,7 +1274,8 @@ function underlinesIn({ start, end }: Excerpt) {
     precedes(item.excerpt.start, end) && precedes(start, item.excerpt.end))
 }
 
-function addNote(item: Note) {
+function addNote(fields: Omit<Note, 'id' | 'updated'>) {
+  const item: Note = { ...fields, id: crypto.randomUUID(), updated: new Date().toISOString() }
   record.notes.push(item)
   if (!saveRecord()) {
     record.notes.pop()
@@ -1473,13 +1495,15 @@ function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
     const position = move(event)
     clearDrag()
     if (!position) return
-    const { at, free } = note
+    const { at, free, updated } = note
     note.at = currentPosition(content.getBoundingClientRect().top + position.y - content.scrollTop)
     note.free = position
+    note.updated = new Date().toISOString()
     if (saveRecord()) paintNotes()
     else {
       note.at = at
       note.free = free
+      note.updated = updated
     }
     layoutMarginNotes()
   }
@@ -1586,10 +1610,12 @@ noteEditor.onsubmit = event => {
   if (!text) return
   const note = editingMarginNote
   if (note) {
-    const previous = note.text
+    const { text: previous, updated } = note
     note.text = text
+    note.updated = new Date().toISOString()
     if (!saveRecord()) {
       note.text = previous
+      note.updated = updated
       return
     }
     paintNotes()
@@ -2002,5 +2028,5 @@ if (/^#[\da-f]{6}$/i.test(savedUnderlineColor)) {
   underlineColor.value = savedUnderlineColor
   content.style.setProperty('--reader-underline-color', underlineColor.value)
 }
-const last = readLocal<string | undefined>('lastBook', undefined)
-if (last) void openBook(last).catch(showError)
+const last = readLast()
+if (last) void openBook(last.id).catch(showError)
