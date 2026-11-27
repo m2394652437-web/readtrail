@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>阅迹 · 本地阅读器</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/main.js"></script>
+</head>
+<body>
+  <header class="top"><strong>阅迹</strong><label class="button primary">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,.markdown" hidden></label></header>
+  <div class="layout">
+    <aside class="library"><h2>书库</h2><div id="books"></div></aside>
+    <main>
+      <p id="status" role="status"></p>
+      <section id="empty"><h1>开始阅读</h1><p>导入本地文档，下次可以从上次的位置继续。</p></section>
+      <section id="reader" hidden>
+        <h1 id="title"></h1>
+        <div class="toolbar">
+          <button id="session"></button><span id="progress"></span>
+          <button id="smaller" aria-label="缩小字号">A−</button><button id="larger" aria-label="放大字号">A+</button>
+        </div>
+        <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
+        <div id="results"></div>
+        <article id="content" tabindex="0" aria-label="正文"></article>
+        <nav class="toolbar"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></nav>
+      </section>
+    </main>
+    <aside id="notebook" hidden>
+      <h2>摘录与笔记</h2>
+      <button id="capture">摘录选中文字</button>
+      <blockquote id="quote" hidden></blockquote>
+      <label for="note">笔记</label><textarea id="note" rows="4" placeholder="记录理解或想问 AI 的问题"></textarea>
+      <button id="save-note">保存笔记</button>
+      <div id="notes"></div>
+      <h2>阅读记录</h2><div id="history"></div>
+      <button id="export" class="primary">导出 Markdown</button>
+    </aside>
+  </div>
+</body>
+</html>
