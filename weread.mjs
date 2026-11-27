@@ -42,7 +42,7 @@ export function createWeReadHandler({ key, fetchGateway = fetch }) {
       }).end(JSON.stringify(data))
     }
     if (!key) {
-      send(503, { error: '尚未配置微信读书。请设置 WEREAD_API_KEY 后重新启动服务。' })
+      send(503, { error: '尚未配置微信读书。请打开「API Key 设置」添加密钥。' })
       return
     }
     try {

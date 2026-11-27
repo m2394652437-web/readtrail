@@ -1,4 +1,4 @@
-type Book = { bookId: string; title: string; author?: string; readerLink?: string; deepLink?: string }
+type Book = { bookId: string; title: string; author?: string; cover?: string; readerLink?: string; deepLink?: string }
 type Progress = { chapterUid?: string; chapterOffset?: number; progress?: number; updateTime?: number; recordReadingTime?: number }
 type Highlight = { chapterUid?: string; markText?: string; range?: string }
 type Note = { chapterUid?: string; chapterName?: string; abstract?: string; content?: string; range?: string }
@@ -12,9 +12,9 @@ type Snapshot = {
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const local = get('local-layout')
 const remote = get('weread-layout')
-const localButton = get<HTMLButtonElement>('source-local')
-const remoteButton = get<HTMLButtonElement>('source-weread')
+const libraryButton = get<HTMLButtonElement>('library')
 const status = get('weread-status')
+const shelfStatus = get('weread-shelf-status')
 const openLink = get<HTMLAnchorElement>('weread-link')
 const exportButton = get<HTMLButtonElement>('weread-export')
 const syncButton = get<HTMLButtonElement>('weread-sync')
@@ -23,24 +23,26 @@ let selected: Book | undefined
 let snapshot: Snapshot | undefined
 let loaded = false
 let revision = 0
+let shelfRevision = 0
 
-async function request<T>(path: string): Promise<T> {
-  const response = await fetch('/api/weread/' + path, { cache: 'no-store' })
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch('/api/weread/' + path, { ...options, cache: 'no-store' })
+  if (response.status === 404 || response.status === 405) throw new Error('请重启阅迹服务以启用微信读书设置。')
   const data = await response.json()
   if (!response.ok) throw new Error(data.error || '微信读书请求失败。')
   return data
 }
 
-function switchSource(showWeRead: boolean) {
+function switchSource(showWeRead: boolean, focusTarget: HTMLElement) {
+  libraryButton.setAttribute('aria-controls', showWeRead ? 'weread-library-sidebar' : 'local-library-sidebar')
+  if (showWeRead && !loaded && !refreshButton.disabled) void loadShelf()
+  window.dispatchEvent(new Event('reader:open-library'))
   if (local.hidden === showWeRead) return
   if (showWeRead) window.dispatchEvent(new Event('reader:leave-local'))
   local.hidden = showWeRead
   remote.hidden = !showWeRead
-  get('local-controls').hidden = showWeRead
-  localButton.setAttribute('aria-pressed', String(!showWeRead))
-  remoteButton.setAttribute('aria-pressed', String(showWeRead))
-  if (!showWeRead) window.dispatchEvent(new Event('reader:enter-local'))
-  if (showWeRead && !loaded && !refreshButton.disabled) void loadShelf()
+  get('reader-controls').classList.toggle('weread-active', showWeRead)
+  focusTarget.focus()
 }
 
 function displayLink(book: Book) {
@@ -153,19 +155,40 @@ function selectBook(book: Book) {
 }
 
 async function loadShelf() {
+  const current = ++shelfRevision
   refreshButton.disabled = true
-  status.textContent = '正在读取微信读书书架…'
+  shelfStatus.textContent = '正在读取微信读书书架…'
   try {
     const { books } = await request<{ books: Book[] }>('shelf')
+    if (current !== shelfRevision) return
     const list = get('weread-books')
     list.replaceChildren(...books.map(book => {
       const button = document.createElement('button')
       button.dataset.bookId = book.bookId
-      button.textContent = book.title + (book.author ? ' · ' + book.author : '')
-      button.onclick = () => selectBook(book)
+      const cover = document.createElement('span')
+      cover.className = 'shelf-cover'
+      cover.setAttribute('aria-hidden', 'true')
+      if (book.cover && /^https:\/\//i.test(book.cover)) {
+        const image = document.createElement('img')
+        image.alt = ''
+        image.loading = 'lazy'
+        image.referrerPolicy = 'no-referrer'
+        image.addEventListener('error', () => image.remove(), { once: true })
+        image.src = book.cover
+        cover.append(image)
+      }
+      const title = document.createElement('span')
+      title.className = 'shelf-title'
+      title.textContent = book.title.trimEnd().replace(/\.(?:txt|md|markdown|epub)$/i, '') || book.title
+      button.append(cover, title)
+      button.onclick = () => {
+        window.dispatchEvent(new Event('reader:close-library'))
+        selectBook(book)
+      }
       return button
     }))
     loaded = true
+    shelfStatus.textContent = books.length ? '' : '书架里暂无电子书。'
     const retained = books.find(book => book.bookId === selected?.bookId)
     if (retained) {
       selectBook(retained)
@@ -177,9 +200,9 @@ async function loadShelf() {
       status.textContent = books.length ? '请选择一本书。' : '书架里暂无电子书。'
     }
   } catch (error) {
-    status.textContent = String(error instanceof Error ? error.message : error)
+    if (current === shelfRevision) shelfStatus.textContent = String(error instanceof Error ? error.message : error)
   } finally {
-    refreshButton.disabled = false
+    if (current === shelfRevision) refreshButton.disabled = false
   }
 }
 
@@ -203,8 +226,42 @@ function exportNotes() {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-localButton.onclick = () => switchSource(false)
-remoteButton.onclick = () => switchSource(true)
+const sidebarLocalButton = get<HTMLButtonElement>('sidebar-source-local')
+const sidebarRemoteButton = get<HTMLButtonElement>('sidebar-source-weread')
+sidebarLocalButton.onclick = () => switchSource(false, sidebarRemoteButton)
+sidebarRemoteButton.onclick = () => switchSource(true, sidebarLocalButton)
 refreshButton.onclick = () => { void loadShelf() }
 syncButton.onclick = () => { if (selected) void syncBook(selected) }
 exportButton.onclick = exportNotes
+
+const keyForm = get<HTMLFormElement>('weread-key-form')
+const keyInput = get<HTMLInputElement>('weread-key')
+const keyStatus = get('weread-key-status')
+const keySave = keyForm.querySelector('button')!
+
+keyForm.onsubmit = async event => {
+  event.preventDefault()
+  keySave.disabled = true
+  keyStatus.textContent = '正在保存…'
+  try {
+    await request('settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: keyInput.value.trim() }),
+    })
+    keyInput.value = ''
+    keyStatus.textContent = '已保存。'
+    revision++
+    loaded = false
+    selected = undefined
+    snapshot = undefined
+    exportButton.disabled = true
+    get('weread-book').hidden = true
+    get('weread-books').replaceChildren()
+    void loadShelf()
+  } catch (error) {
+    keyStatus.textContent = error instanceof Error ? error.message : '保存失败，请重试。'
+  } finally {
+    keySave.disabled = false
+  }
+}

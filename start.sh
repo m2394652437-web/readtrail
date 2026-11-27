@@ -8,7 +8,8 @@ url="http://127.0.0.1:$port/"
 reader_ready() {
   local page
   page=$(curl -fsS --max-time 1 "$url" 2>/dev/null) || return 1
-  [[ "$page" == *'<meta name="reader-build" content="weread">'* ]]
+  [[ "$page" == *'<meta name="reader-build" content="weread">'* ]] &&
+    curl -fsS --max-time 1 "${url}weread.js" -o /dev/null 2>/dev/null
 }
 
 open_reader() {
@@ -26,6 +27,11 @@ fi
 if reader_ready; then
   open_reader
   exit
+fi
+
+if curl -sS --max-time 1 "$url" -o /dev/null 2>/dev/null; then
+  printf '端口 %s 上已有旧版阅迹或其他服务。请先停止它，再运行 ./start.sh。\n' "$port" >&2
+  exit 1
 fi
 
 if ! command -v node >/dev/null || [[ $(node -p 'Number(process.versions.node.split(".")[0])') -lt 24 ]]; then
