@@ -2194,8 +2194,11 @@ document.addEventListener('visibilitychange', () => {
 // Back at the computer: pick up what the phone read meanwhile, before a scroll here stamps an old position as new.
 async function catchUp(id: string) {
   const before = record.positionAt
+  const revision = openRevision
   await syncRecord(id)
   await syncLast()
+  // The user opened another book meanwhile; their choice wins.
+  if (revision !== openRevision) return
   const last = readLast()
   if (last && last.id !== book?.id) await openBook(last.id)
   else if (book?.id === id && record.positionAt !== before) restorePosition(record.position)
