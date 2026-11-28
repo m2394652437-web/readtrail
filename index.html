@@ -64,6 +64,23 @@
           </div>
           <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
             <div id="results"></div>
+            <details id="ai-settings" hidden>
+              <summary>AI 设置</summary>
+              <form id="ai-settings-form">
+                <label for="ai-url">地址</label>
+                <input id="ai-url" type="url" placeholder="https://api.openai.com/v1" maxlength="500">
+                <label for="ai-key">密钥（留空则不改）</label>
+                <input id="ai-key" type="password" autocomplete="off" maxlength="500">
+                <label for="ai-model">模型名</label>
+                <input id="ai-model" maxlength="500">
+                <label for="ai-prompt-ask">询问提示词</label>
+                <textarea id="ai-prompt-ask" rows="4" maxlength="20000"></textarea>
+                <label for="ai-prompt-translate">翻译提示词</label>
+                <textarea id="ai-prompt-translate" rows="4" maxlength="20000"></textarea>
+                <button type="submit">保存</button>
+                <p id="ai-settings-status" role="status"></p>
+              </form>
+            </details>
           </div>
           <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读设置宽度"></button>
           <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读设置高度"></button>

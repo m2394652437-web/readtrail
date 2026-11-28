@@ -2203,6 +2203,66 @@ async function catchUp(id: string) {
   if (last && last.id !== book?.id) await openBook(last.id)
   else if (book?.id === id && record.positionAt !== before) restorePosition(record.position)
 }
+
+const aiSettings = element<HTMLDetailsElement>('ai-settings')
+const aiSettingsForm = element<HTMLFormElement>('ai-settings-form')
+const aiSettingsStatus = element('ai-settings-status')
+const aiUrl = element<HTMLInputElement>('ai-url')
+const aiKey = element<HTMLInputElement>('ai-key')
+const aiModel = element<HTMLInputElement>('ai-model')
+const aiPromptAsk = element<HTMLTextAreaElement>('ai-prompt-ask')
+const aiPromptTranslate = element<HTMLTextAreaElement>('ai-prompt-translate')
+let aiConfigured = false
+
+async function aiRequest(path: string, init?: RequestInit) {
+  const response = await fetch('/api/ai/' + path, init)
+  if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || 'AI 请求失败。')
+  return response
+}
+
+function showAiSettings(settings: { url: string, model: string, prompts: { ask: string, translate: string }, configured: boolean, hasKey: boolean }) {
+  aiUrl.value = settings.url
+  aiModel.value = settings.model
+  aiPromptAsk.value = settings.prompts.ask
+  aiPromptTranslate.value = settings.prompts.translate
+  aiKey.value = ''
+  aiKey.placeholder = settings.hasKey ? '已保存' : ''
+  aiConfigured = settings.configured
+}
+
+function openAiSettings(message: string) {
+  settingsPanel.open = aiSettings.open = true
+  aiSettingsStatus.textContent = message
+  ;(aiUrl.value ? aiModel : aiUrl).focus()
+}
+
+aiSettingsForm.onsubmit = async event => {
+  event.preventDefault()
+  const save = aiSettingsForm.querySelector('button')!
+  save.disabled = true
+  aiSettingsStatus.textContent = '正在保存…'
+  try {
+    const response = await aiRequest('settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: aiUrl.value.trim(), key: aiKey.value.trim(), model: aiModel.value.trim(),
+        prompts: { ask: aiPromptAsk.value, translate: aiPromptTranslate.value },
+      }),
+    })
+    showAiSettings(await response.json())
+    aiSettingsStatus.textContent = '已保存。'
+  } catch (error) {
+    aiSettingsStatus.textContent = error instanceof Error ? error.message : String(error)
+  } finally {
+    save.disabled = false
+  }
+}
+
+if (onComputer) {
+  aiSettings.hidden = false
+  void aiRequest('settings').then(response => response.json()).then(showAiSettings).catch(showError)
+}
 paintLibrary()
 resizeFont(0)
 const savedLineSpacing = readLocal('lineSpacing', lineSpacing.value)

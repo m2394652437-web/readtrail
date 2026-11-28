@@ -137,6 +137,10 @@ summary.button::-webkit-details-marker { display: none; }
 .epub-links button[aria-current] { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
 #epub-navigation .toolbar:first-child > button { flex: 1; }
 .reading-sidebar details > summary { cursor: pointer; margin: .9rem 0 .4rem; color: var(--ink-2); font-size: .875rem; }
+#ai-settings-form { display: grid; gap: .4rem; }
+#ai-settings-form textarea { margin: 0; }
+#ai-settings-status { margin: 0; font-size: .875rem; color: var(--ink-2); }
+#ai-settings-status:empty { display: none; }
 
 /* Notes & history lists */
 #notes > div, #notes > details > div, #history > p { padding: .65rem 0; margin: 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
