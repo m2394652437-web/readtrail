@@ -45,7 +45,62 @@ export function createAiHandler({ file }) {
       send(response, 405, { error: '请求方式无效。' })
       return
     }
+    if (path === '/api/ai/chat') {
+      if (method !== 'POST') {
+        send(response, 405, { error: '请求方式无效。' })
+        return
+      }
+      await chat(request, response)
+      return
+    }
     send(response, 404, { error: '没有这个接口。' })
+  }
+
+  async function chat(request, response) {
+    const input = parse(await readBody(request, 1 << 20))
+    const { action, book, chapter, excerpt, messages } = input ?? {}
+    if (!Object.hasOwn(defaults, action) || typeof book !== 'string' || typeof chapter !== 'string' ||
+      typeof excerpt !== 'string' || !Array.isArray(messages) || !messages.length || messages[0]?.role !== 'user' ||
+      !messages.every(m => ['user', 'assistant'].includes(m?.role) && typeof m.content === 'string')) {
+      throw new HttpError(400, '对话内容不对。')
+    }
+    const config = load()
+    if (!config.url || !config.model) throw new HttpError(400, '先填好 AI 地址和模型名。')
+    const head = '书名：' + book + (chapter ? '\n章节：' + chapter : '') + '\n\n原文：\n' + excerpt
+    const first = action === 'ask' ? head + '\n\n问题：' + messages[0].content : head
+    const controller = new AbortController()
+    response.on('close', () => controller.abort())
+    let upstream
+    try {
+      upstream = await fetch(config.url.replace(/\/+$/, '') + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...config.key && { Authorization: 'Bearer ' + config.key } },
+        body: JSON.stringify({
+          model: config.model,
+          stream: true,
+          messages: [
+            { role: 'system', content: config.prompts[action] },
+            { role: 'user', content: first },
+            ...messages.slice(1).map(({ role, content }) => ({ role, content })),
+          ],
+        }),
+        signal: controller.signal,
+      })
+    } catch {
+      if (!controller.signal.aborted) send(response, 502, { error: '连不上 AI 接口。' })
+      return
+    }
+    if (!upstream.ok) {
+      send(response, 502, { error: 'AI 接口返回 ' + upstream.status + '：' + (await upstream.text().catch(() => '')).slice(0, 300) })
+      return
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' })
+    try {
+      for await (const chunk of upstream.body) response.write(chunk)
+    } catch {
+      // The reader left or the AI service dropped the stream; either way there is no one to tell.
+    }
+    response.end()
   }
 
   return async function handle(request, response) {
