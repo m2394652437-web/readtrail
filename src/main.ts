@@ -2347,9 +2347,16 @@ function openAiSettings(message: string) {
   ;(aiUrl.value ? aiModel : aiUrl).focus()
 }
 
+element('ai-openrouter').onclick = () => {
+  aiUrl.value = 'https://openrouter.ai/api/v1'
+  aiModel.value = 'openrouter/free'
+  aiSettingsStatus.textContent = '填上 OpenRouter 的密钥，再保存。'
+  aiKey.focus()
+}
+
 aiSettingsForm.onsubmit = async event => {
   event.preventDefault()
-  const save = aiSettingsForm.querySelector('button')!
+  const save = aiSettingsForm.querySelector<HTMLButtonElement>('button[type="submit"]')!
   save.disabled = true
   aiSettingsStatus.textContent = '正在保存…'
   try {
