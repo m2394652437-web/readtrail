@@ -2448,14 +2448,7 @@ async function sendAi(content: string) {
     }
     reply.replaceChildren(renderMarkdown(text))
   } catch (error) {
-    if (!controller.signal.aborted && !text) {
-      // Drop the failed question so sending again does not repeat it.
-      chat.messages.pop()
-      asked.remove()
-      reply.remove()
-      aiChatInput.value = content
-      aiChatStatus.textContent = error instanceof Error ? error.message : String(error)
-    } else if (!controller.signal.aborted) aiChatStatus.textContent = '回答没有收完。'
+    if (!controller.signal.aborted) aiChatStatus.textContent = text ? '回答没有收完。' : error instanceof Error ? error.message : String(error)
   } finally {
     if (aiController === controller) {
       aiController = undefined
@@ -2464,10 +2457,13 @@ async function sendAi(content: string) {
   }
   if (aiChat !== chat) return
   if (text) chat.messages.push({ role: 'assistant', content: text })
-  else if (chat.messages.at(-1)?.role === 'user') {
+  else {
+    // Drop the unanswered question so sending again does not repeat it.
     chat.messages.pop()
     asked.remove()
     reply.remove()
+    aiChatInput.value = content
+    if (!controller.signal.aborted) aiChatStatus.textContent ||= '没有收到回答。'
   }
 }
 
