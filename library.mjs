@@ -28,7 +28,7 @@ export function writeAtomic(url, text, mode) {
   }
 }
 
-function readJson(url, fallback) {
+export function readJson(url, fallback) {
   try {
     return JSON.parse(readFileSync(url, 'utf8'))
   } catch (error) {
@@ -37,19 +37,19 @@ function readJson(url, fallback) {
   }
 }
 
-function send(response, status, data) {
+export function send(response, status, data) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
     .end(typeof data === 'string' ? data : JSON.stringify(data))
 }
 
-class HttpError extends Error {
+export class HttpError extends Error {
   constructor(status, message) {
     super(message)
     this.status = status
   }
 }
 
-async function readBody(request, limit) {
+export async function readBody(request, limit) {
   const chunks = []
   let bytes = 0
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
@@ -63,7 +63,7 @@ async function readBody(request, limit) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function parse(text) {
+export function parse(text) {
   try {
     return JSON.parse(text)
   } catch {

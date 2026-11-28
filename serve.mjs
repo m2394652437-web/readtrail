@@ -5,6 +5,7 @@ import { networkInterfaces } from 'node:os'
 import { execFile } from 'node:child_process'
 import { stripTypeScriptTypes } from 'node:module'
 import { createWeReadHandler } from './weread.mjs'
+import { createAiHandler } from './ai.mjs'
 import { createLibraryHandler, authorized, trustedHost, writeAtomic } from './library.mjs'
 
 const routes = {
@@ -39,6 +40,7 @@ if (!code) {
   writeAtomic(codeFile, code + '\n', 0o600)
 }
 const handleLibrary = createLibraryHandler({ dir: new URL('data/', import.meta.url), code })
+const handleAi = createAiHandler({ file: new URL('.ai-config', import.meta.url) })
 
 function saveKey(value) {
   writeAtomic(keyFile, value + '\n', 0o600)
@@ -135,6 +137,10 @@ createServer((request, response) => {
       send(403, { error: '只能在电脑上使用。' })
       return
     }
+  }
+  if (path.startsWith('/api/ai/')) {
+    void handleAi(request, response)
+    return
   }
   if (request.url === '/api/fonts') {
     listFonts(response)
