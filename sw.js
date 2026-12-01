@@ -1,6 +1,6 @@
 // Network first so code changes show up on refresh; the cache lets the phone open the reader offline.
 const cacheName = 'readtrail-v1'
-const files = ['/', '/style.css', '/main.js', '/weread.js', '/epub.js', '/document.js', '/sync.js']
+const files = ['/', '/style.css', '/main.js', '/weread.js', '/epub.js', '/pdf.js', '/document.js', '/sync.js']
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(files)))
@@ -11,7 +11,8 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url)
-  if (event.request.method !== 'GET' || url.origin !== location.origin || !files.includes(url.pathname)) return
+  if (event.request.method !== 'GET' || url.origin !== location.origin ||
+      !files.includes(url.pathname) && !url.pathname.startsWith('/pdfjs/')) return
   event.respondWith(fetch(event.request).then(response => {
     if (response.ok) {
       const copy = response.clone()

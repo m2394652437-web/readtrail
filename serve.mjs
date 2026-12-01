@@ -1,5 +1,6 @@
 import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
+import { extname } from 'node:path'
 import { randomInt } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { execFile } from 'node:child_process'
@@ -13,10 +14,46 @@ const routes = {
   '/style.css': ['style.css', 'text/css'],
   '/main.js': ['src/main.ts', 'text/javascript'],
   '/weread.js': ['src/weread.ts', 'text/javascript'],
+  '/pdf.js': ['src/pdf.ts', 'text/javascript'],
   '/epub.js': ['src/epub.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
   '/sync.js': ['src/sync.ts', 'text/javascript'],
   '/sw.js': ['sw.js', 'text/javascript'],
+}
+const pdfTypes = {
+  '.html': 'text/html; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.json': 'application/json',
+  '.ftl': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+}
+
+function servePdfAsset(request, response, path) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    response.writeHead(405, { Allow: 'GET, HEAD' }).end()
+    return
+  }
+  if (!/^\/pdfjs\/\d+\.\d+\.\d+\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(path)) {
+    response.writeHead(404).end()
+    return
+  }
+  let data
+  try {
+    data = readFileSync(new URL('vendor' + path, import.meta.url))
+  } catch (error) {
+    response.writeHead(error.code === 'ENOENT' || error.code === 'EISDIR' ? 404 : 500).end()
+    return
+  }
+  response.writeHead(200, {
+    'Content-Type': pdfTypes[extname(path)] ?? 'application/octet-stream',
+    'Content-Length': data.length,
+    'Cache-Control': 'public, max-age=31536000, immutable',
+  }).end(request.method === 'HEAD' ? undefined : data)
 }
 const port = Number(process.env.PORT || 4173)
 const keyFile = new URL('.weread-key', import.meta.url)
@@ -114,6 +151,10 @@ function listFonts(response) {
 
 createServer((request, response) => {
   const path = request.url?.split('?')[0] ?? ''
+  if (path.startsWith('/pdfjs/')) {
+    servePdfAsset(request, response, path)
+    return
+  }
   if (path.startsWith('/api/')) {
     const send = (status, data) => response.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',

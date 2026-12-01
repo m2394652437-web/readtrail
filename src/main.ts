@@ -1,3 +1,4 @@
+import { PdfView } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
@@ -11,6 +12,8 @@ type EpubAsset = { url: string; width: number; height: number }
 const origin: Position = { block: 0, offset: 0 }
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const content = element('content')
+const pdfHost = element('pdf-reader')
+let pdfView: PdfView | undefined
 const selectionActions = element('selection-actions')
 const freeNoteAction = element<HTMLButtonElement>('selection-free-note')
 const noteEditor = element<HTMLFormElement>('note-editor')
@@ -268,7 +271,7 @@ function paintLibrary() {
       event.preventDefault()
       moveBook(button, event.key === 'ArrowLeft' ? -1 : 1)
     }
-    const displayName = info.name.trimEnd().replace(/\.(?:txt|md|markdown|epub)$/i, '') || info.name
+    const displayName = info.name.trimEnd().replace(/\.(?:txt|md|markdown|epub|pdf)$/i, '') || info.name
     const cover = document.createElement('span')
     cover.className = 'shelf-cover'
     cover.setAttribute('aria-hidden', 'true')
@@ -310,10 +313,12 @@ function paintLibrary() {
 }
 
 function positionLabel(position: Position) {
+  if (book?.pdf) return '第 ' + (position.block + 1) + ' 页'
   return '第 ' + (position.block + 1) + ' 段 · 原文偏移 ' + position.offset
 }
 
 function positionPercentage(position: Position) {
+  if (book?.pdf) return pdfView?.pageCount ? Math.min(100, Math.round((position.block + 1) * 100 / pdfView.pageCount)) : 0
   if (chapterBlocks.length && book?.blocks.length === 1 && !book.blocks[0].text) {
     return Math.round(((position.chapter ?? 0) + 1) * 100 / chapterBlocks.length)
   }
@@ -321,6 +326,10 @@ function positionPercentage(position: Position) {
 }
 
 function paintProgress() {
+  if (book?.pdf) {
+    element('progress').textContent = pdfView?.pageCount ? positionLabel(record.position) + ' / ' + pdfView.pageCount : ''
+    return
+  }
   const chapter = record.position.chapter
   const title = chapter === undefined ? undefined : book?.epub?.chapters[chapter]?.title
   element('progress').textContent = '约 ' + positionPercentage(record.position) + '% · ' +
@@ -729,6 +738,7 @@ function queueUpload(stored: Book) {
 }
 
 function currentPosition(top = content.getBoundingClientRect().top + content.clientTop): Position {
+  if (book?.pdf) return { block: (pdfView?.page ?? 1) - 1, offset: 0 }
   let low = 0
   let high = Math.max(0, content.children.length - 1)
   while (low < high) {
@@ -1078,6 +1088,10 @@ function navigate(index: number, hit?: Hit, marker?: string) {
 }
 
 function restorePosition(position: Position) {
+  if (book?.pdf) {
+    pdfView?.goTo(Math.max(1, Math.trunc(position.block) + 1))
+    return
+  }
   const { block, chapter } = position
   const marker = chapter !== undefined && chapterBlocks[chapter] === block ? chapterMarker(chapter) : undefined
   navigate(block, undefined, marker)
@@ -1112,6 +1126,7 @@ async function openBook(id: string, refresh = false) {
   closeNoteEditor()
   if (book?.id !== loaded.id) endAiChat()
   searchRevision++
+  closePdf()
   book = loaded
   selectedHistory = undefined
   prepareEpub(book)
@@ -1124,10 +1139,19 @@ async function openBook(id: string, refresh = false) {
   element<HTMLInputElement>('query').value = ''
   element('title').textContent = book.epub?.title || book.name
   element('empty').hidden = true
-  settingsPanel.hidden = false
-  notebookPanel.hidden = false
+  settingsPanel.hidden = notebookPanel.hidden = content.hidden = Boolean(book.pdf)
   historyPanel.hidden = false
-  content.hidden = false
+  if (book.pdf) {
+    settingsPanel.open = notebookPanel.open = false
+    content.replaceChildren()
+    paintMarginNotes()
+    paintProgress()
+    pdfView = new PdfView(pdfHost, book.pdf, book.name, Math.max(1, Math.trunc(record.position.block) + 1),
+      checkpoint, readingActivity, showError)
+    paintSidebar()
+    paintLibrary()
+    return true
+  }
   renderedHit = undefined
   const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
   const blocks = document.createDocumentFragment()
@@ -1139,6 +1163,12 @@ async function openBook(id: string, refresh = false) {
   paintSidebar()
   paintLibrary()
   return true
+}
+
+function closePdf() {
+  pdfView?.close()
+  pdfView = undefined
+  pdfHost.hidden = true
 }
 
 function showError(error: unknown) {
@@ -1189,6 +1219,7 @@ async function removeBook(info: BookInfo) {
       endSession()
       closeNoteEditor()
       endAiChat()
+      closePdf()
       book = undefined
       searchRevision++
       resetSelectionMenu()
@@ -1208,9 +1239,18 @@ async function removeBook(info: BookInfo) {
 }
 
 async function importBook(file: File, name = file.name) {
+  const pdf = /\.pdf$/i.test(file.name) ? file.slice(0, file.size, 'application/pdf') : undefined
   const imported = /\.epub$/i.test(file.name) ? await readEpub(file) : undefined
-  const text = imported?.text ?? await file.text()
-  const parsed = await processDocument<{ id: string; blocks: Block[] }>({ kind: 'parse', text })
+  const text = imported?.text ?? (pdf ? '' : await file.text())
+  let parsed: { id: string; blocks: Block[] }
+  if (pdf) {
+    if (!(await pdf.slice(0, 1024).text()).includes('%PDF-')) throw new Error('文件不是有效的 PDF 文档')
+    const digest = await crypto.subtle.digest('SHA-256', await pdf.arrayBuffer())
+    const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    parsed = { id: 'pdf-' + hex, blocks: [] }
+  } else {
+    parsed = await processDocument({ kind: 'parse', text })
+  }
   if (imported) {
     // Keep existing text-based IDs for books with reading records.
     if (!text) {
@@ -1231,8 +1271,8 @@ async function importBook(file: File, name = file.name) {
     }
     return { id: parsed.id, added: false, upgraded }
   }
-  if (!imported && !parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
-  const stored = { ...parsed, name, epub: imported?.epub }
+  if (!pdf && !imported && !parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
+  const stored = { ...parsed, name, epub: imported?.epub, ...(pdf && { pdf }) }
   await storeBook(stored)
   const updated = [...library, { id: parsed.id, name }]
   if (!saveLocal('library', updated)) throw new Error('无法保存书架')
@@ -1274,10 +1314,10 @@ folderInput.onchange = async () => {
   folderInput.value = ''
   if (fileInput.disabled) return
   const documents = files
-    .filter(file => /\.(txt|md|markdown|epub)$/i.test(file.name))
+    .filter(file => /\.(txt|md|markdown|epub|pdf)$/i.test(file.name))
     .sort((a, b) => a.webkitRelativePath.localeCompare(b.webkitRelativePath, 'zh-CN', { numeric: true }))
   if (!documents.length) {
-    folderStatus.textContent = '文件夹中没有 TXT、Markdown 或 EPUB 文档。'
+    folderStatus.textContent = '文件夹中没有 TXT、Markdown、EPUB 或 PDF 文档。'
     return
   }
 
@@ -1624,7 +1664,7 @@ function paintMarginNotes() {
     card.remove()
   }
   savedMarginNotes = []
-  if (book) {
+  if (book && !book.pdf) {
     for (const note of record.notes) {
       if (!note.text || (!note.free && (!note.excerpt || !book.blocks[note.excerpt.start.block]))) continue
       const card = document.createElement('button')
@@ -1862,7 +1902,8 @@ element('export').onclick = () => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-content.onscroll = () => {
+function readingActivity() {
+  if (element('local-layout').hidden) return
   lastScroll = Date.now()
   startSession()
   clearTimeout(scrollTimer)
@@ -1870,6 +1911,10 @@ content.onscroll = () => {
   clearTimeout(idleTimer)
   // Two still minutes were not reading, so the session ends at the last scroll.
   idleTimer = window.setTimeout(() => endSession(lastScroll), idleLimit)
+}
+
+content.onscroll = () => {
+  if (!book?.pdf) readingActivity()
 }
 
 function resizeFont(delta: number) {

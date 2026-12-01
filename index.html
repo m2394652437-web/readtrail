@@ -170,7 +170,7 @@
       </div>
       <div class="library-imports">
         <button id="sidebar-source-weread" type="button">切换到微信读书</button>
-        <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,application/epub+zip" hidden></label>
+        <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,.pdf,application/epub+zip,application/pdf" hidden></label>
         <button id="add-folder" type="button">添加文件夹</button>
       </div>
       <div id="sync-bar" hidden>
@@ -192,6 +192,7 @@
     <main>
       <p id="status" role="status"></p>
       <section id="empty"><h1>开始阅读</h1><p>在书架打开或导入本地文档。</p></section>
+      <section id="pdf-reader" aria-label="PDF 文档" hidden></section>
       <div class="reading-area">
         <article id="content" tabindex="0" aria-label="正文" hidden></article>
         <div id="scroll-thumb" aria-hidden="true"></div>

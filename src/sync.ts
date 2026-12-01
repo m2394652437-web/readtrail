@@ -11,7 +11,7 @@ export type Record = { position: Position; positionAt: string; sessions: Session
 export type LastBook = { id: string; at: string }
 // `updated` is only set on copies downloaded from the computer.
 export type BookInfo = { id: string; name: string; updated?: string }
-export type Book = BookInfo & { blocks: Block[]; epub?: Epub }
+export type Book = BookInfo & { blocks: Block[]; epub?: Epub; pdf?: Blob }
 export type RemoteBook = { id: string; name: string; updated: string }
 
 const epoch = new Date(0).toISOString()
@@ -67,6 +67,7 @@ export function newerLast(a: LastBook | null, b: LastBook | null) {
 export class SyncError extends Error {}
 
 export async function encodeBook(book: Book) {
+  if (book.pdf) return { ...book, pdf: (await book.pdf.bytes()).toBase64() }
   if (!book.epub) return book
   const assets = await Promise.all(book.epub.assets.map(async ([key, blob, width, height]) =>
     [key, (await blob.bytes()).toBase64(), width, height, blob.type]))
@@ -74,6 +75,9 @@ export async function encodeBook(book: Book) {
 }
 
 export function decodeBook(data: any): Book {
+  if (typeof data.pdf === 'string') {
+    return { ...data, pdf: new Blob([Uint8Array.fromBase64(data.pdf)], { type: 'application/pdf' }) }
+  }
   if (!data.epub) return data
   const assets = data.epub.assets.map(([key, base64, width, height, type]: [string, string, number, number, string]) =>
     [key, new Blob([Uint8Array.fromBase64(base64)], { type }), width, height])

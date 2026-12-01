@@ -88,3 +88,15 @@ test('position tie keeps the further one', () => {
   assert.deepEqual(mergeRecord(rec({}), rec({ position: p(40) })).position, p(40))
   assert.deepEqual(mergeRecord(rec({ position: p(40) }), rec({})).position, p(40))
 })
+
+test('PDF book sync preserves arbitrary binary bytes and MIME type', async () => {
+  const bytes = Uint8Array.of(37, 80, 68, 70, 45, 0, 255)
+  const pdf = new Blob([bytes], { type: 'application/pdf' })
+  const book = { id: 'pdf-1', name: '文档.pdf', blocks: [], pdf }
+  const encoded = await encodeBook(book)
+  assert.equal(encoded.pdf, bytes.toBase64())
+  const decoded = decodeBook(JSON.parse(JSON.stringify(encoded)))
+  assert.equal(decoded.id, book.id)
+  assert.equal(decoded.pdf.type, 'application/pdf')
+  assert.deepEqual(await decoded.pdf.bytes(), bytes)
+})
