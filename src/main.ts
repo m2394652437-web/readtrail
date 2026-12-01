@@ -1,3 +1,4 @@
+import { ReadingBlocks } from './reading-blocks.js'
 import { PdfView } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
@@ -12,6 +13,7 @@ type EpubAsset = { url: string; width: number; height: number }
 const origin: Position = { block: 0, offset: 0 }
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const content = element('content')
+const readingBlocks = new ReadingBlocks(content)
 const pdfHost = element('pdf-reader')
 let pdfView: PdfView | undefined
 const selectionActions = element('selection-actions')
@@ -144,6 +146,7 @@ let idleTimer: number | undefined
 let lastScroll = 0
 const epubAssets = new Map<string, EpubAsset>()
 const epubBlocks = new Map<number, EpubBlock>()
+const markerBlocks = new Map<string, number>()
 let chapterBlocks: number[] = []
 let tocButtons: HTMLButtonElement[] = []
 let activeChapter = -1
@@ -642,6 +645,7 @@ async function syncRecord(id: string, fromOpen = false) {
   }
   saveRecord(false)
   rebuildUnderlines()
+  if (record.notes.some(note => note.free)) readingBlocks.finish()
   const oldNotes = new Set(previous.notes)
   const newNotes = new Set(record.notes)
   for (const note of previous.notes) {
@@ -776,22 +780,16 @@ function queueUpload(stored: Book) {
 
 function currentPosition(top = content.getBoundingClientRect().top + content.clientTop): Position {
   if (book?.pdf) return { block: (pdfView?.page ?? 1) - 1, offset: 0 }
-  let low = 0
-  let high = Math.max(0, content.children.length - 1)
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2)
-    if (content.children[middle].getBoundingClientRect().bottom > top) high = middle
-    else low = middle + 1
-  }
-  const index = low
+  const index = readingBlocks.indexAt(top)
   const position: Position = { block: index, offset: book?.blocks[index]?.offset || 0 }
   if (chapterBlocks.length) {
     let low = 0
     let high = chapterBlocks.length - 1
     while (low < high) {
       const middle = Math.ceil((low + high) / 2)
+      const block = chapterBlocks[middle]
       const marker = document.getElementById(chapterMarker(middle))
-      if (marker && marker.getBoundingClientRect().top <= top + 1) low = middle
+      if (block < index || (block === index && marker && marker.getBoundingClientRect().top <= top + 1)) low = middle
       else high = middle - 1
     }
     position.chapter = low
@@ -1022,6 +1020,7 @@ function prepareEpub(book?: Book) {
   for (const asset of epubAssets.values()) URL.revokeObjectURL(asset.url)
   epubAssets.clear()
   epubBlocks.clear()
+  markerBlocks.clear()
   chapterBlocks = []
   tocButtons = []
   activeChapter = -1
@@ -1058,6 +1057,7 @@ function prepareEpub(book?: Book) {
   }
   const addMarker = (marker: EpubMarker) => {
     const index = blockAt(marker.offset)
+    if ('id' in marker) markerBlocks.set(marker.id, index)
     const block = book.blocks[index]
     presentation(index).markers.push({ ...marker, offset: Math.min(marker.offset, block.offset + block.text.length) })
   }
@@ -1103,19 +1103,22 @@ function prepareEpub(book?: Book) {
 function navigate(index: number, hit?: Hit, marker?: string, trackMove = true) {
   if (!book) return
   index = Math.max(0, Math.min(book.blocks.length - 1, index))
+  index = markerBlocks.get(marker ?? '') ?? index
+  readingBlocks.show(index)
   const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
+  const opened = book
   if (renderedHit !== hit) {
     if (renderedHit) {
       const { block } = renderedHit
-      content.children[block].replaceWith(renderBlock(book.blocks[block].text, block, markdown))
+      readingBlocks.replace(block, () => renderBlock(opened.blocks[block].text, block, markdown))
     }
     if (hit) {
       const { block } = hit
-      content.children[block].replaceWith(renderBlock(book.blocks[block].text, block, markdown, hit))
+      readingBlocks.replace(block, () => renderBlock(opened.blocks[block].text, block, markdown, hit))
     }
     renderedHit = hit
   }
-  const target = content.children[index]
+  const target = readingBlocks.block(index)
   const anchor = marker ? document.getElementById(marker) || target :
     hit ? target?.querySelector('mark') || target : target
   content.scrollTop = anchor && (index > 0 || hit || marker)
@@ -1178,16 +1181,15 @@ async function openBook(id: string, refresh = false) {
   historyPanel.hidden = false
   if (book.pdf) {
     settingsPanel.open = notebookPanel.open = false
-    content.replaceChildren()
+    readingBlocks.reset()
     paintMarginNotes()
     paintProgress()
     pdfView = new PdfView(pdfHost, book.pdf, book.name, Math.max(1, Math.trunc(record.position.block) + 1),
       checkpoint, readingActivity, showError)
   } else {
     const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
-    const blocks = document.createDocumentFragment()
-    book.blocks.forEach(({ text }, index) => blocks.append(renderBlock(text, index, markdown)))
-    content.replaceChildren(blocks)
+    readingBlocks.reset(loaded.blocks.length, index => renderBlock(loaded.blocks[index].text, index, markdown,
+      renderedHit?.block === index ? renderedHit : undefined), record.notes.some(note => note.free))
     paintMarginNotes()
     updateEpubScrollSpace()
     restorePosition(record.position, false)
@@ -1274,7 +1276,7 @@ async function removeBook(info: BookInfo) {
       searchRevision++
       resetSelectionMenu()
       prepareEpub()
-      content.replaceChildren()
+      readingBlocks.reset()
       paintMarginNotes()
       content.hidden = true
       settingsPanel.hidden = notebookPanel.hidden = historyPanel.hidden = true
@@ -1481,11 +1483,12 @@ function rebuildUnderlines() {
 }
 
 function renderExcerptBlocks({ start, end }: Excerpt) {
-  if (!book) return
+  const opened = book
+  if (!opened) return
   const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
   for (let index = start.block; index <= end.block && index < book.blocks.length; index++) {
     const hit = renderedHit?.block === index ? renderedHit : undefined
-    content.children[index]?.replaceWith(renderBlock(book.blocks[index].text, index, markdown, hit))
+    readingBlocks.replace(index, () => renderBlock(opened.blocks[index].text, index, markdown, hit))
   }
 }
 
@@ -1657,8 +1660,12 @@ content.addEventListener('contextmenu', event => {
 
 freeNoteAction.onclick = () => {
   const target = freeNoteTarget
-  if (!book || !target) return
+  if (!book || !target?.free) return
   selectionActions.hidePopover()
+  // A free note stores an absolute document coordinate.
+  const before = content.scrollTop
+  readingBlocks.finish()
+  target.free = { ...target.free, y: target.free.y + content.scrollTop - before }
   openNoteEditor(target)
 }
 
@@ -1690,9 +1697,9 @@ function openNoteEditor(draft: NonNullable<typeof noteDraft>, note?: Note) {
 }
 
 function marginNoteLineTop({ block, offset }: Position) {
-  const paragraph = content.children[block]
+  const paragraph = readingBlocks.block(block)
   const source = book?.blocks[block]
-  if (!paragraph || !source) return content.getBoundingClientRect().top
+  if (!paragraph || !source) return readingBlocks.bounds(block)?.top ?? content.getBoundingClientRect().top
   let remaining = Math.max(0, offset - source.offset)
   const text = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT)
   for (let node = text.nextNode() as Text | null; node; node = text.nextNode() as Text | null) {
@@ -1964,7 +1971,9 @@ function readingActivity() {
 }
 
 content.onscroll = () => {
-  if (!book?.pdf) readingActivity()
+  if (book?.pdf || readingBlocks.consumeCompensatedScroll()) return
+  readingBlocks.showViewport()
+  readingActivity()
 }
 
 function resizeFont(delta: number) {
@@ -2280,7 +2289,7 @@ window.addEventListener('reader:enter-local', () => {
     opening.needsRestore = false
     restorePosition(record.position, false)
     opening.position = currentPosition()
-  }
+  } else readingBlocks.showViewport()
 })
 window.addEventListener('pagehide', () => endSession())
 document.addEventListener('click', event => {

@@ -16,6 +16,7 @@ const routes = {
   '/weread.js': ['src/weread.ts', 'text/javascript'],
   '/pdf.js': ['src/pdf.ts', 'text/javascript'],
   '/epub.js': ['src/epub.ts', 'text/javascript'],
+  '/reading-blocks.js': ['src/reading-blocks.ts', 'text/javascript'],
   '/document.js': ['src/document.ts', 'text/javascript'],
   '/sync.js': ['src/sync.ts', 'text/javascript'],
   '/sw.js': ['sw.js', 'text/javascript'],

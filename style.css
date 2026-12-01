@@ -206,6 +206,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #content:focus-visible { outline: 0; }
 #content > * { margin: 0 0 .5em; white-space: pre-wrap; overflow-wrap: anywhere; }
 #content h2, #content h3, #content h4, #content h5, #content h6 { line-height: 1.45; margin: 1.4em 0 .6em; font-weight: 600; letter-spacing: .04em; color: var(--ink); }
+#content > .reading-placeholder { margin: 0; }
+#content[data-batching] { overflow-anchor: none; }
 #content > h2:first-child { margin-top: 0; }
 #content h2 { font-size: 1.5em; }
 #content h3 { font-size: 1.25em; }
