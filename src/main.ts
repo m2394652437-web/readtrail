@@ -605,14 +605,26 @@ function saveRecord(sync = onComputer) {
   return saved
 }
 
-async function syncRecord(id: string) {
+async function syncRecord(id: string, opened?: { book: Book; position: Position }) {
   const remote = await exchangeRecord(id, normalizeRecord(readLocal('record.' + id, null)))
   // Merge again with the record as it is now, since reading went on during the request.
   if (book?.id !== id) {
     saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
     return
   }
+  const openingView = opened?.book === book
+  const visiblePosition = openingView ? currentPosition() : undefined
+  const samePosition = (a: Position, b: Position) =>
+    a.block === b.block && a.offset === b.offset && a.chapter === b.chapter
+  const stillAtOpeningPosition = opened && visiblePosition && samePosition(visiblePosition, opened.position)
+  // The scroll handler may still be waiting to checkpoint a recent move.
+  if (visiblePosition && !stillAtOpeningPosition) checkpoint()
+  const previous = record
   record = mergeRecord(record, remote)
+  if (openingView && renderedHit) {
+    record.position = previous.position
+    record.positionAt = previous.positionAt
+  }
   if (session && !record.sessions.includes(session)) {
     const kept = record.sessions.find(item => item.start === session?.start)
     if (kept) session = kept
@@ -620,6 +632,17 @@ async function syncRecord(id: string) {
   }
   saveRecord(false)
   rebuildUnderlines()
+  const oldNotes = new Set(previous.notes)
+  const newNotes = new Set(record.notes)
+  for (const note of previous.notes) {
+    if (!newNotes.has(note) && note.excerpt && (note.underline || note.text)) renderExcerptBlocks(note.excerpt)
+  }
+  for (const note of record.notes) {
+    if (!oldNotes.has(note) && note.excerpt && (note.underline || note.text)) renderExcerptBlocks(note.excerpt)
+  }
+  if (stillAtOpeningPosition && !renderedHit && !samePosition(visiblePosition, record.position)) {
+    restorePosition(record.position, false)
+  }
   paintNotes()
   paintMarginNotes()
   paintSidebar()
@@ -762,12 +785,12 @@ function currentPosition(top = content.getBoundingClientRect().top + content.cli
   return position
 }
 
-function checkpoint() {
+function checkpoint(trackMove = true) {
   if (!book || element('local-layout').hidden) return
   clearTimeout(scrollTimer)
   const position = currentPosition()
   // Only a real move counts, so restoring a book on open does not make it the latest read.
-  if (position.block !== record.position.block || position.offset !== record.position.offset) {
+  if (trackMove && (position.block !== record.position.block || position.offset !== record.position.offset)) {
     record.positionAt = new Date().toISOString()
     saveLast(book.id)
   }
@@ -1062,7 +1085,7 @@ function prepareEpub(book?: Book) {
   toc.append(...tocButtons)
 }
 
-function navigate(index: number, hit?: Hit, marker?: string) {
+function navigate(index: number, hit?: Hit, marker?: string, trackMove = true) {
   if (!book) return
   index = Math.max(0, Math.min(book.blocks.length - 1, index))
   const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
@@ -1084,17 +1107,17 @@ function navigate(index: number, hit?: Hit, marker?: string) {
     ? Math.ceil(content.scrollTop + anchor.getBoundingClientRect().top -
       content.getBoundingClientRect().top - content.clientTop)
     : 0
-  checkpoint()
+  checkpoint(trackMove)
 }
 
-function restorePosition(position: Position) {
+function restorePosition(position: Position, trackMove = true) {
   if (book?.pdf) {
     pdfView?.goTo(Math.max(1, Math.trunc(position.block) + 1))
     return
   }
   const { block, chapter } = position
   const marker = chapter !== undefined && chapterBlocks[chapter] === block ? chapterMarker(chapter) : undefined
-  navigate(block, undefined, marker)
+  navigate(block, undefined, marker, trackMove)
 }
 
 function updateEpubScrollSpace() {
@@ -1118,10 +1141,6 @@ async function openBook(id: string, refresh = false) {
   const loaded = await loadBook(id)
   if (revision !== openRevision || !library.some(info => info.id === id)) return false
   if (!loaded) throw new Error('找不到文档')
-  if (onComputer) {
-    await syncRecord(id).catch(() => {})
-    if (revision !== openRevision || !library.some(info => info.id === id)) return false
-  }
   endSession()
   closeNoteEditor()
   if (book?.id !== loaded.id) endAiChat()
@@ -1135,6 +1154,7 @@ async function openBook(id: string, refresh = false) {
   rebuildUnderlines()
   if (readLast()?.id !== id) saveLast(id)
   resetSelectionMenu()
+  renderedHit = undefined
   results.replaceChildren()
   element<HTMLInputElement>('query').value = ''
   element('title').textContent = book.epub?.title || book.name
@@ -1148,20 +1168,28 @@ async function openBook(id: string, refresh = false) {
     paintProgress()
     pdfView = new PdfView(pdfHost, book.pdf, book.name, Math.max(1, Math.trunc(record.position.block) + 1),
       checkpoint, readingActivity, showError)
-    paintSidebar()
-    paintLibrary()
-    return true
+  } else {
+    const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
+    const blocks = document.createDocumentFragment()
+    book.blocks.forEach(({ text }, index) => blocks.append(renderBlock(text, index, markdown)))
+    content.replaceChildren(blocks)
+    paintMarginNotes()
+    updateEpubScrollSpace()
+    restorePosition(record.position, false)
   }
-  renderedHit = undefined
-  const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
-  const blocks = document.createDocumentFragment()
-  book.blocks.forEach(({ text }, index) => blocks.append(renderBlock(text, index, markdown)))
-  content.replaceChildren(blocks)
-  paintMarginNotes()
-  updateEpubScrollSpace()
-  restorePosition(record.position)
   paintSidebar()
-  paintLibrary()
+  if (refresh) paintLibrary()
+  else {
+    const shelf = element('books')
+    shelf.querySelector('[aria-current]')?.removeAttribute('aria-current')
+    for (const button of shelf.querySelectorAll('button')) {
+      if (button.dataset.id === id) {
+        button.setAttribute('aria-current', 'true')
+        break
+      }
+    }
+  }
+  if (onComputer) void syncRecord(id, { book, position: currentPosition() }).catch(() => {})
   return true
 }
 
