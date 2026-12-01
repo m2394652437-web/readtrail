@@ -41,6 +41,7 @@ function switchSource(showWeRead: boolean, focusTarget: HTMLElement) {
   if (showWeRead) window.dispatchEvent(new Event('reader:leave-local'))
   local.hidden = showWeRead
   remote.hidden = !showWeRead
+  if (!showWeRead) window.dispatchEvent(new Event('reader:enter-local'))
   get('reader-controls').classList.toggle('weread-active', showWeRead)
   focusTarget.focus()
 }

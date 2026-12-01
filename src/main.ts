@@ -131,6 +131,13 @@ let menuRange: Range | undefined
 const underlines = new Map<number, { start: number; end: number }[]>()
 const noteUnderlines: typeof underlines = new Map()
 let openRevision = 0
+let openingRecordView: {
+  id: string
+  position: Position
+  pending: boolean
+  moved: boolean
+  needsRestore: boolean
+} | undefined
 let searchRevision = 0
 let scrollTimer: number | undefined
 let idleTimer: number | undefined
@@ -605,23 +612,26 @@ function saveRecord(sync = onComputer) {
   return saved
 }
 
-async function syncRecord(id: string, opened?: { book: Book; position: Position }) {
+async function syncRecord(id: string, fromOpen = false) {
   const remote = await exchangeRecord(id, normalizeRecord(readLocal('record.' + id, null)))
   // Merge again with the record as it is now, since reading went on during the request.
   if (book?.id !== id) {
     saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
     return
   }
-  const openingView = opened?.book === book
-  const visiblePosition = openingView ? currentPosition() : undefined
+  // An older response for the same book can arrive after the book was reopened.
+  const opening = openingRecordView?.id === id && (fromOpen || openingRecordView.pending)
+    ? openingRecordView : undefined
+  const visiblePosition = opening && !element('local-layout').hidden ? currentPosition() : undefined
   const samePosition = (a: Position, b: Position) =>
     a.block === b.block && a.offset === b.offset && a.chapter === b.chapter
-  const stillAtOpeningPosition = opened && visiblePosition && samePosition(visiblePosition, opened.position)
+  const moved = opening && visiblePosition && !samePosition(visiblePosition, opening.position)
   // The scroll handler may still be waiting to checkpoint a recent move.
-  if (visiblePosition && !stillAtOpeningPosition) checkpoint()
+  if (moved) checkpoint()
+  const keepPosition = opening && (opening.moved || moved || renderedHit)
   const previous = record
   record = mergeRecord(record, remote)
-  if (openingView && renderedHit) {
+  if (keepPosition) {
     record.position = previous.position
     record.positionAt = previous.positionAt
   }
@@ -640,8 +650,12 @@ async function syncRecord(id: string, opened?: { book: Book; position: Position 
   for (const note of record.notes) {
     if (!oldNotes.has(note) && note.excerpt && (note.underline || note.text)) renderExcerptBlocks(note.excerpt)
   }
-  if (stillAtOpeningPosition && !renderedHit && !samePosition(visiblePosition, record.position)) {
-    restorePosition(record.position, false)
+  if (opening && !keepPosition) {
+    if (!visiblePosition) opening.needsRestore = true
+    else if (!samePosition(visiblePosition, record.position)) {
+      restorePosition(record.position, false)
+      opening.position = currentPosition()
+    }
   }
   paintNotes()
   paintMarginNotes()
@@ -792,6 +806,7 @@ function checkpoint(trackMove = true) {
   // Only a real move counts, so restoring a book on open does not make it the latest read.
   if (trackMove && (position.block !== record.position.block || position.offset !== record.position.offset)) {
     record.positionAt = new Date().toISOString()
+    if (openingRecordView?.id === book.id) openingRecordView.moved = true
     saveLast(book.id)
   }
   record.position = position
@@ -1189,7 +1204,13 @@ async function openBook(id: string, refresh = false) {
       }
     }
   }
-  if (onComputer) void syncRecord(id, { book, position: currentPosition() }).catch(() => {})
+  if (onComputer) {
+    const hidden = element('local-layout').hidden
+    const opening = openingRecordView = {
+      id, position: hidden ? record.position : currentPosition(), pending: true, moved: false, needsRestore: hidden,
+    }
+    void syncRecord(id, true).catch(() => {}).finally(() => { opening.pending = false })
+  }
   return true
 }
 
@@ -1249,6 +1270,7 @@ async function removeBook(info: BookInfo) {
       endAiChat()
       closePdf()
       book = undefined
+      openingRecordView = undefined
       searchRevision++
       resetSelectionMenu()
       prepareEpub()
@@ -2252,6 +2274,14 @@ underlineColor.onchange = () => {
   saveLocal('underlineColor', underlineColor.value)
 }
 window.addEventListener('reader:leave-local', () => endSession())
+window.addEventListener('reader:enter-local', () => {
+  const opening = openingRecordView
+  if (opening?.needsRestore && book?.id === opening.id) {
+    opening.needsRestore = false
+    restorePosition(record.position, false)
+    opening.position = currentPosition()
+  }
+})
 window.addEventListener('pagehide', () => endSession())
 document.addEventListener('click', event => {
   const path = event.composedPath()
