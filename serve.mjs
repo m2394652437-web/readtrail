@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import { randomInt } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
@@ -12,15 +12,15 @@ import { createLibraryHandler, authorized, trustedHost, writeAtomic } from './li
 const routes = {
   '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
-  '/reader-platform.js': ['src/reader-platform.ts', 'text/javascript'],
-  '/main.js': ['src/main.ts', 'text/javascript'],
-  '/weread.js': ['src/weread.ts', 'text/javascript'],
-  '/pdf.js': ['src/pdf.ts', 'text/javascript'],
-  '/epub.js': ['src/epub.ts', 'text/javascript'],
-  '/reading-blocks.js': ['src/reading-blocks.ts', 'text/javascript'],
-  '/document.js': ['src/document.ts', 'text/javascript'],
-  '/sync.js': ['src/sync.ts', 'text/javascript'],
   '/sw.js': ['sw.js', 'text/javascript'],
+}
+// Only these names reach src/, so a request cannot climb out of it.
+const script = /^\/([a-z0-9-]+)\.js$/
+
+function scripts() {
+  return readdirSync(new URL('src/', import.meta.url))
+    .filter(file => /^[a-z0-9-]+\.ts$/.test(file))
+    .map(file => '/' + file.slice(0, -3) + '.js')
 }
 const pdfTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -216,13 +216,20 @@ createServer((request, response) => {
     void createWeReadHandler({ key })(request.url, response)
     return
   }
-  const route = Object.hasOwn(routes, request.url) && routes[request.url]
-  if (!route) {
+  const name = request.url?.match(script)?.[1]
+  const route = Object.hasOwn(routes, request.url) ? routes[request.url] : name && ['src/' + name + '.ts', 'text/javascript']
+  let source
+  try {
+    source = route && readFileSync(new URL(route[0], import.meta.url), 'utf8')
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  if (source === undefined) {
     response.writeHead(404).end()
     return
   }
   const [file, type] = route
-  const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+  if (file === 'sw.js') source = 'const scripts = ' + JSON.stringify(scripts()) + '\n' + source
   response.writeHead(200, { 'Content-Type': type + '; charset=utf-8' })
   response.end(file.endsWith('.ts') ? stripTypeScriptTypes(source) : source)
 }).listen(port, process.env.HOST || '0.0.0.0', () => {

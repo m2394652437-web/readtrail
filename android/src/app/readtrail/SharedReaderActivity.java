@@ -34,11 +34,6 @@ public class SharedReaderActivity extends Activity {
     static {
         ASSETS.put("/index.html", "text/html");
         ASSETS.put("/style.css", "text/css");
-        for (String module : new String[] {
-            "main", "reader-platform", "reading-blocks", "document", "pdf", "sync", "epub", "weread"
-        }) {
-            ASSETS.put("/" + module + ".js", "text/javascript");
-        }
     }
     private static final String POLICY = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         + "connect-src 'self'; worker-src 'self'; img-src 'self' blob: data:; frame-src 'none'; form-action 'none'; base-uri 'none'";
@@ -86,7 +81,8 @@ public class SharedReaderActivity extends Activity {
             if (!"GET".equals(request.getMethod()) || !local(url)) return unavailable();
             String path = url.getEncodedPath();
             try {
-                String mime = ASSETS.get(path);
+                // package-reader.mjs copies every src file, so any such name may be a module.
+                String mime = path != null && path.matches("/[a-z0-9-]+\\.js") ? "text/javascript" : ASSETS.get(path);
                 if (mime != null) {
                     return response(mime, getAssets().open("reader" + path));
                 }

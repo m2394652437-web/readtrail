@@ -4,6 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
+import { addGroup, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
@@ -176,9 +177,6 @@ function saveLocal(key: string, value: unknown) {
   return false
 }
 
-type ShelfBook = BookInfo & { groupId?: string }
-type ShelfGroup = { id: string; name: string; parentId?: string }
-
 let library = readLocal<ShelfBook[]>('library', []).map(info => ({ ...info, name: bookFileName(info.name) }))
 let shelfGroups = readLocal<ShelfGroup[]>('shelfGroups', [])
 let shelfRootOrder = readLocal<string[]>('shelfRootOrder', [])
@@ -309,12 +307,6 @@ function shelfTileKey(tile: HTMLElement) {
   return tile.dataset.groupId ? 'group:' + tile.dataset.groupId : 'book:' + tile.dataset.id
 }
 
-function orderShelfTiles(keys: string[], order = shelfRootOrder) {
-  const remaining = new Set(keys)
-  const ordered = order.filter(key => remaining.delete(key))
-  return [...ordered, ...remaining]
-}
-
 function saveShelfTileOrder() {
   const group = currentShelfGroup()
   const tiles = shelfGrid.querySelectorAll<HTMLButtonElement>(':scope > button')
@@ -367,33 +359,21 @@ function enableShelfDrag(button: HTMLButtonElement) {
         .find(tile => tile && tile !== button) ?? undefined
     }
 
-    function dropFolder(target: HTMLButtonElement | undefined, clientX: number) {
-      if (!target?.dataset.groupId) return undefined
-      // Only the folder's middle takes the drop; its edges place the tile beside it.
+    function dropAt(pointer: { clientX: number; clientY: number }) {
+      const target = shelfTarget(pointer)
+      if (!target) return {}
+      const tiles = Array.from(shelfGrid.children)
       const { left, width } = target.getBoundingClientRect()
-      const fraction = (clientX - left) / width
-      return fraction >= .25 && fraction <= .75 ? target : undefined
-    }
-
-    function insertAfter(target: HTMLButtonElement, clientX: number) {
-      if (!target.dataset.groupId) {
-        return !!(button.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING)
-      }
-      const { left, width } = target.getBoundingClientRect()
-      return clientX >= left + width / 2
+      const drop = shelfDrop(tiles.indexOf(button), { index: tiles.indexOf(target), folder: !!target.dataset.groupId, left, width }, pointer.clientX)
+      return { target, drop }
     }
 
     function follow(pointer: { clientX: number; clientY: number }) {
-      const target = shelfTarget(pointer)
-      const folder = dropFolder(target, pointer.clientX)
-      highlight(folder)
+      const { target, drop } = dropAt(pointer)
+      highlight(drop === 'into' ? target : undefined)
       // A tile still sliding away would bounce straight back under the pointer.
-      if (!folder && target && !target.getAnimations().length) {
-        // Beside a folder target, its own slot stays put, so the pointer can go on to its center.
-        const after = insertAfter(target, pointer.clientX)
-        if ((after ? target.nextElementSibling : target.previousElementSibling) !== button) {
-          slideBooks(() => after ? target.after(button) : target.before(button), button)
-        }
+      if (target && (drop === 'before' || drop === 'after') && !target.getAnimations().length) {
+        slideBooks(() => drop === 'after' ? target.after(button) : target.before(button), button)
       }
       button.style.translate = ''
       const slot = button.getBoundingClientRect()
@@ -404,8 +384,7 @@ function enableShelfDrag(button: HTMLButtonElement) {
       listeners.abort()
       highlight()
       if (!moved) return
-      const target = pointer && shelfTarget(pointer)
-      const folder = pointer && dropFolder(target, pointer.clientX)
+      const { target, drop } = pointer ? dropAt(pointer) : {}
       const from = button.style.translate
       button.style.translate = ''
       button.classList.remove('lifted')
@@ -414,14 +393,14 @@ function enableShelfDrag(button: HTMLButtonElement) {
         paintLibrary()
         return
       }
-      const groupId = folder?.dataset.groupId
+      const groupId = drop === 'into' ? target?.dataset.groupId : undefined
       if (groupId && folderTile) {
         const group = shelfGroups.find(item => item.id === button.dataset.groupId)
         if (group) showShelfGroupStatus(moveFolderTo(group, groupId))
         return
       }
       if (groupId) {
-        const saved = moveShelfDocuments(new Set([button.dataset.id!]), groupId)
+        const saved = saveLibrary(moveBooks(library, new Set([button.dataset.id!]), groupId))
         paintLibrary()
         showShelfGroupStatus(saved ? '已移动 1 份文档。' : status.textContent ?? '')
         return
@@ -530,25 +509,12 @@ function currentShelfGroup() {
   return shelfGroups.find(group => group.id === shelfFilter)
 }
 
-function shelfGroupPath(group: ShelfGroup) {
-  const path = [group]
-  const seen = new Set([group.id])
-  let parent = shelfGroups.find(item => item.id === group.parentId)
-  while (parent && !seen.has(parent.id)) {
-    path.unshift(parent)
-    seen.add(parent.id)
-    const parentId = parent.parentId
-    parent = shelfGroups.find(item => item.id === parentId)
-  }
-  return path
-}
-
 function shelfGroupLabel(group: ShelfGroup) {
-  return shelfGroupPath(group).map(item => item.name).join(' / ')
+  return groupPath(shelfGroups, group).map(item => item.name).join(' / ')
 }
 
 function groupOptions(exclude?: ShelfGroup) {
-  const groups = shelfGroups.filter(group => !exclude || !shelfGroupPath(group).some(item => item.id === exclude.id))
+  const groups = shelfGroups.filter(group => !exclude || !insideGroup(shelfGroups, group, exclude.id))
   return [new Option('书架', ungroupedShelf),
     ...groups.map(group => new Option(shelfGroupLabel(group), group.id))]
 }
@@ -560,7 +526,7 @@ function shelfTreeList(groups: (ShelfGroup | undefined)[]) {
   list.append(...groups.map(group => {
     const id = group?.id ?? allShelfGroups
     const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
-    const children = orderShelfTiles(shelfGroups.filter(item => item.parentId === group?.id).map(item => 'group:' + item.id), order)
+    const children = orderTiles(shelfGroups.filter(item => item.parentId === group?.id).map(item => 'group:' + item.id), order)
       .map(key => shelfGroups.find(item => 'group:' + item.id === key)!)
     const open = shelfTreeOpen.has(id)
     const item = document.createElement('li')
@@ -813,21 +779,15 @@ function updateShelfGroups(groups: ShelfGroup[], filter: string) {
   return true
 }
 
-function promptShelfGroupName(parentId: string | undefined, group?: ShelfGroup) {
-  const name = window.prompt(group ? '输入新的文件夹名称' : '输入文件夹名称', group?.name ?? '')?.trim()
-  if (name === undefined) return
-  if (!name || shelfGroups.some(item => item.id !== group?.id && item.parentId === parentId && item.name === name)) {
-    showShelfGroupStatus(name ? '已存在同名文件夹。' : '请输入文件夹名称。')
-    return
-  }
-  return name
+function promptShelfGroupName(group?: ShelfGroup) {
+  return window.prompt(group ? '输入新的文件夹名称' : '输入文件夹名称', group?.name ?? '')?.trim()
 }
 
 function openShelfGroup(groupId: string, remember = true) {
   // Browser history gives Alt+Left/Right, mouse side buttons and the Android back gesture for free.
   if (remember && groupId !== shelfFilter) window.history.pushState({ shelfGroup: groupId }, '')
   const group = shelfGroups.find(item => item.id === groupId)
-  if (group) for (const item of [undefined, ...shelfGroupPath(group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
+  if (group) for (const item of [undefined, ...groupPath(shelfGroups, group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
   finishShelfSelectionBox()
   if (groupId !== shelfFilter) selectedShelfBooks?.clear()
   shelfFilter = groupId
@@ -843,31 +803,26 @@ addEventListener('popstate', event => {
 })
 createShelfGroup.onclick = () => {
   const parentId = currentShelfGroup()?.id
-  const name = promptShelfGroupName(parentId)
-  if (!name) return
+  const name = promptShelfGroupName()
+  if (name === undefined) return
   const id = crypto.getRandomValues(new Uint32Array(4)).join('-')
-  updateShelfGroups([...shelfGroups, { id, name, parentId }], parentId ?? allShelfGroups)
+  const groups = addGroup(shelfGroups, { id, name, parentId })
+  if (typeof groups === 'string') showShelfGroupStatus(groups)
+  else updateShelfGroups(groups, parentId ?? allShelfGroups)
 }
 function renameShelfGroup(group: ShelfGroup) {
   if (fileInput.disabled) return
-  const name = promptShelfGroupName(group.parentId, group)
-  if (name && name !== group.name) {
-    updateShelfGroups(shelfGroups.map(item => item.id === group.id ? { ...item, name } : item), shelfFilter)
-  }
+  const name = promptShelfGroupName(group)
+  if (name === undefined) return
+  const groups = renameGroup(shelfGroups, group, name)
+  if (typeof groups === 'string') showShelfGroupStatus(groups)
+  else if (groups !== shelfGroups) updateShelfGroups(groups, shelfFilter)
 }
 function removeShelfGroup(group: ShelfGroup) {
   if (fileInput.disabled || !window.confirm('删除文件夹「' + group.name + '」？其中的文档和子文件夹将移到上一级。')) return
-  const directBooks = new Set(library.filter(info => info.groupId === group.id).map(info => info.id))
   const previous = library
-  const siblingNames = new Set(shelfGroups.filter(item => item.parentId === group.parentId && item.id !== group.id).map(item => item.name))
-  const groups = shelfGroups.filter(item => item.id !== group.id).map(item => {
-    if (item.parentId !== group.id) return item
-    let name = item.name
-    for (let suffix = 2; siblingNames.has(name); suffix++) name = item.name + ' (' + suffix + ')'
-    siblingNames.add(name)
-    return { ...item, name, parentId: group.parentId }
-  })
-  if (group.parentId && directBooks.size && !moveShelfDocuments(directBooks, group.parentId)) {
+  const { groups, books } = removeGroup(shelfGroups, library, group)
+  if (books !== library && !saveLibrary(books)) {
     showShelfGroupStatus(status.textContent ?? '')
     return
   }
@@ -878,15 +833,9 @@ function removeShelfGroup(group: ShelfGroup) {
 }
 
 function moveFolderTo(group: ShelfGroup, parentId?: string) {
-  const parent = shelfGroups.find(item => item.id === parentId)
-  if (parentId && (!parent || shelfGroupPath(parent).some(item => item.id === group.id))) {
-    return '无法移到该文件夹。'
-  }
-  if (parentId === group.parentId) return ''
-  if (shelfGroups.some(item => item.parentId === parentId && item.name === group.name)) {
-    return '目标文件夹已有同名文件夹。'
-  }
-  const groups = shelfGroups.map(item => item.id === group.id ? { ...item, parentId } : item)
+  const groups = moveGroup(shelfGroups, group, parentId)
+  if (typeof groups === 'string') return groups
+  if (groups === shelfGroups) return ''
   return updateShelfGroups(groups, shelfFilter) ? '' : status.textContent ?? ''
 }
 
@@ -939,8 +888,7 @@ moveShelfList.onchange = () => {
   confirmShelfMove.disabled = !moveShelfList.querySelector('input:checked')
 }
 element('cancel-shelf-move').onclick = () => moveShelfDialog.close()
-function moveShelfDocuments(selected: ReadonlySet<string>, groupId?: string) {
-  const updated = library.map(info => selected.has(info.id) ? { ...info, groupId } : info)
+function saveLibrary(updated: ShelfBook[]) {
   if (!saveLocal('library', updated)) return false
   library = updated
   return true
@@ -951,7 +899,7 @@ moveShelfForm.onsubmit = event => {
   const selected = shelfMoveSelection ?? new Set(Array.from(moveShelfList.querySelectorAll<HTMLInputElement>('input:checked'), box => box.value))
   const groupId = bookGroupSelect.value || undefined
   if (fileInput.disabled || !selected.size || (groupId && !shelfGroups.some(group => group.id === groupId))) return
-  if (!moveShelfDocuments(selected, groupId)) {
+  if (!saveLibrary(moveBooks(library, selected, groupId))) {
     moveShelfStatus.textContent = status.textContent
     moveShelfStatus.hidden = false
     return
@@ -1106,7 +1054,7 @@ function paintLibrary() {
       ungroupShelfBook.onclick = () => {
         bookActions.hidePopover()
         if (fileInput.disabled) return
-        if (!moveShelfDocuments(new Set([info.id]))) {
+        if (!saveLibrary(moveBooks(library, new Set([info.id])))) {
           showShelfGroupStatus(status.textContent ?? '')
           button.focus({ preventScroll: true })
           return
@@ -1128,7 +1076,7 @@ function paintLibrary() {
   const tiles = [...folders, ...books]
   const byKey = new Map(tiles.map(tile => [shelfTileKey(tile), tile]))
   const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
-  shelfGrid.replaceChildren(...orderShelfTiles([...byKey.keys()], order).map(key => byKey.get(key)!))
+  shelfGrid.replaceChildren(...orderTiles([...byKey.keys()], order).map(key => byKey.get(key)!))
 }
 
 function positionLabel(position: Position, separator = ' · ') {

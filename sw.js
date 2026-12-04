@@ -1,6 +1,7 @@
 // Network first so code changes show up on refresh; the cache lets the phone open the reader offline.
 const cacheName = 'readtrail-v1'
-const files = ['/', '/style.css', '/main.js', '/reader-platform.js', '/weread.js', '/epub.js', '/pdf.js', '/document.js', '/reading-blocks.js', '/sync.js']
+// serve.mjs puts `scripts`, the list of src files, in front of this file.
+const files = ['/', '/style.css', ...scripts]
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(files)))
