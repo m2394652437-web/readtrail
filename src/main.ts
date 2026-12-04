@@ -261,10 +261,18 @@ async function savePdfCover(id: string, image: Blob) {
   })
 }
 
+// Folder piles repaint the same covers often, and an EPUB cover costs a whole-book read.
+// shortcut: covers stay in memory until reload, add eviction if large libraries run short of memory.
+const shelfCovers = new Map<string, Promise<Blob | null | undefined>>()
+
 async function loadShelfCover(id: string, cover: HTMLElement) {
-  const asset = id.startsWith('pdf-')
-    ? await loadPdfCover(id)
-    : epubCover((await loadBook(id))?.epub)
+  let pending = shelfCovers.get(id)
+  if (!pending) {
+    pending = id.startsWith('pdf-') ? loadPdfCover(id) : loadBook(id).then(book => epubCover(book?.epub))
+    shelfCovers.set(id, pending)
+    pending.catch(() => shelfCovers.delete(id))
+  }
+  const asset = await pending
   if (!asset || !cover.isConnected) return
   const image = document.createElement('img')
   image.alt = ''
