@@ -486,7 +486,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .shelf-grid > button.shelf-selection-preview > .shelf-cover,
 .shelf-grid > button[aria-pressed="true"] > .shelf-cover { outline: 2px solid var(--accent); }
 .shelf-grid > button:hover > .shelf-cover { transform: translateY(-3px); box-shadow: 0 2px 4px #2a26191f, 0 14px 24px -6px #2a261940; }
-.shelf-grid > button.lifted { position: relative; z-index: 1; cursor: grabbing; }
+.shelf-grid > button.lifted { position: relative; z-index: 2; cursor: grabbing; }
 .shelf-grid > button.lifted > .shelf-cover { transform: translateY(-6px) scale(1.06) rotate(-1.5deg); box-shadow: 0 4px 8px #2a26192e, 0 24px 36px -8px #2a26195c; }
 .shelf-grid > button:focus-visible { outline: 0; }
 .shelf-grid > button:focus-visible > .shelf-cover { outline: 2px solid var(--accent); outline-offset: 3px; }
