@@ -4,6 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
+import { closeSession, idleLimit, keepLiveSession, openSession, placePosition, qualifiesForHistory, storedRecord } from './reading-clock.js'
 import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
 import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
@@ -187,7 +188,8 @@ let selectedShelfBooks: Set<string> | undefined
 let shelfMoveSelection: ReadonlySet<string> | undefined
 let book: Book | undefined
 let record: Record
-let session: Session | undefined
+// The start of the session being read.
+let liveStart: string | undefined
 // Session starts and note ids, so a replaced record keeps the selection.
 let selectedHistory: Set<string> | undefined
 let selectedNotes: Set<string> | undefined
@@ -1208,7 +1210,7 @@ function historyTimeLabel(item: Session) {
   const start = new Date(item.start)
   const date = historyDate.format(start)
   const startLabel = date + ' ' + historyTime.format(start)
-  if (!item.end) return startLabel + '　' + (item === session ? '阅读中' : '结束时间缺失')
+  if (!item.end) return startLabel + '　' + (item.start === liveStart ? '阅读中' : '结束时间缺失')
 
   const end = new Date(item.end)
   const endDate = historyDate.format(end)
@@ -1325,7 +1327,7 @@ function paintHistoryCalendar() {
     const sessions = info.id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + info.id, null)).sessions
     for (const item of sessions) {
       const start = Date.parse(item.start)
-      const sessionEnd = item.end ? Date.parse(item.end) : item === session && qualifiesForHistory(item) ? now : NaN
+      const sessionEnd = item.end ? Date.parse(item.end) : item.start === liveStart && qualifiesForHistory(item, now) ? now : NaN
       const end = Math.min(sessionEnd, now, nextMonth.getTime())
       let cursor = Math.max(start, first.getTime())
       while (cursor < end) {
@@ -1412,11 +1414,11 @@ historyCancel.onclick = () => {
 historyDelete.onclick = () => {
   const selection = selectedHistory
   if (!book || !selection?.size) return
-  const endsSession = Boolean(session && selection.has(session.start))
+  const endsSession = Boolean(liveStart && selection.has(liveStart))
   if (!window.confirm('删除所选的 ' + selection.size + ' 条阅读记录？' +
     (endsSession ? '本次阅读也会结束。' : ''))) return
   if (!commitRecord(removeSessions(record, selection))) return
-  if (endsSession) session = undefined
+  if (endsSession) liveStart = undefined
   selectedHistory = undefined
   paintSidebar()
   if (historySelect.disabled) recordViewSwitch.focus()
@@ -1558,11 +1560,6 @@ notesDelete.onclick = () => {
   else notesSelect.focus()
 }
 
-function qualifiesForHistory(item: Session) {
-  const end = item.end ? Date.parse(item.end) : Date.now()
-  return end - Date.parse(item.start) >= 10 * 60 * 1000
-}
-
 function readLast(): LastBook | null {
   const last = readLocal<LastBook | string | null>('lastBook', null)
   return typeof last === 'string' ? { id: last, at: new Date(0).toISOString() } : last
@@ -1574,10 +1571,7 @@ function saveLast(id: string | null) {
 
 function saveRecord(next = record, sync = onComputer || readerPlatform.android) {
   if (!book) return
-  const sessions = session && !qualifiesForHistory(session)
-    ? next.sessions.filter(item => item !== session)
-    : next.sessions
-  const saved = saveLocal('record.' + book.id, { ...next, sessions })
+  const saved = saveLocal('record.' + book.id, storedRecord(next, liveStart, Date.now()))
   if (saved && sync) {
     const id = book.id
     clearTimeout(syncTimers.get(id))
@@ -1628,11 +1622,7 @@ async function syncRecord(id: string, fromOpen = false) {
     record.position = previous.position
     record.positionAt = previous.positionAt
   }
-  if (session && !record.sessions.includes(session)) {
-    const kept = record.sessions.find(item => item.start === session?.start)
-    if (kept) session = kept
-    else record.sessions.push(session)
-  }
+  record = keepLiveSession(record, previous, liveStart)
   saveRecord(record, false)
   rebuildUnderlines()
   if (record.notes.some(note => note.free)) readingBlocks.finish()
@@ -1808,25 +1798,20 @@ function currentPosition(top = content.getBoundingClientRect().top + content.cli
 function checkpoint(trackMove = true) {
   if (!book || element('local-layout').hidden) return
   clearTimeout(scrollTimer)
-  const position = currentPosition()
-  // Only a real move counts, so restoring a book on open does not make it the latest read.
-  if (trackMove && (position.block !== record.position.block || position.offset !== record.position.offset)) {
-    record.positionAt = new Date().toISOString()
+  const placed = placePosition(record, currentPosition(), liveStart, trackMove ? new Date().toISOString() : undefined)
+  if (placed.moved) {
     if (openingRecordView?.id === book.id) openingRecordView.moved = true
     saveLast(book.id)
   }
-  record.position = position
-  if (session) session.to = record.position
+  record = placed.record
   saveRecord()
   paintProgress()
 }
 
-const idleLimit = 2 * 60 * 1000
-
 function startSession() {
-  if (!book || session || element('local-layout').hidden) return
-  session = { start: new Date().toISOString(), end: null, from: record.position, to: record.position }
-  record.sessions.push(session)
+  if (!book || liveStart || element('local-layout').hidden) return
+  liveStart = new Date().toISOString()
+  record = openSession(record, liveStart)
   paintSidebar()
 }
 
@@ -1835,12 +1820,9 @@ function endSession(end = Math.min(Date.now(), lastScroll + idleLimit)) {
   clearTimeout(idleTimer)
   if (!book) return
   checkpoint()
-  if (!session) return
-  session.end = new Date(end).toISOString()
-  if (!qualifiesForHistory(session)) {
-    record.sessions = record.sessions.filter(item => item !== session)
-  }
-  session = undefined
+  if (!liveStart) return
+  record = closeSession(record, liveStart, new Date(end).toISOString())
+  liveStart = undefined
   saveRecord()
   paintSidebar()
 }
@@ -3080,8 +3062,8 @@ element('export').onclick = () => {
     '当前位置：' + positionLabel(record.position) + '（约 ' + positionPercentage(record.position) + '%）',
     '', '## 阅读会话', '']
   for (const item of record.sessions) {
-    if (item === session && !qualifiesForHistory(item)) continue
-    lines.push('- ' + item.start + ' → ' + (item.end || (item === session ? '进行中' : '结束时间缺失')) +
+    if (item.start === liveStart && !qualifiesForHistory(item, Date.now())) continue
+    lines.push('- ' + item.start + ' → ' + (item.end || (item.start === liveStart ? '进行中' : '结束时间缺失')) +
       ' · ' + positionLabel(item.from) + ' → ' + positionLabel(item.to))
   }
   lines.push('', '## 笔记与画线', '')
