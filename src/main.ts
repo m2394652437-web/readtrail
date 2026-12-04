@@ -4,6 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
+import { addNote, editNote, lastUnderline, removeNotes, removeSessions, underlinesIn } from './notes.js'
 import { addGroup, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
@@ -30,7 +31,7 @@ const marginNotes = element('margin-notes')
 const marginNoteTrack = element('margin-note-track')
 let noteDraft: Pick<Note, 'at' | 'excerpt' | 'free'> | undefined
 let freeNoteTarget: Pick<Note, 'at' | 'free'> | undefined
-let editingMarginNote: Note | undefined
+let editingNoteId: string | undefined
 let savedMarginNotes: { card: HTMLButtonElement; note: Note }[] = []
 const epubNote = element<HTMLDialogElement>('epub-note')
 const epubNavigation = element<HTMLDetailsElement>('epub-navigation')
@@ -187,8 +188,9 @@ let shelfMoveSelection: ReadonlySet<string> | undefined
 let book: Book | undefined
 let record: Record
 let session: Session | undefined
-let selectedHistory: Set<Session> | undefined
-let selectedNotes: Set<Note> | undefined
+// Session starts and note ids, so a replaced record keeps the selection.
+let selectedHistory: Set<string> | undefined
+let selectedNotes: Set<string> | undefined
 const openNoteGroups = new Set<string>()
 let fontSize = readLocal('fontSize', 20)
 let searchDocumentId: string | undefined
@@ -1131,14 +1133,14 @@ function historyTimeLabel(item: Session) {
 }
 
 function paintChoices<T>(
-  list: HTMLElement, entries: T[], selection: Set<T> | undefined,
+  list: HTMLElement, entries: T[], selection: Set<string> | undefined, key: (item: T) => string,
   select: HTMLButtonElement, remove: HTMLButtonElement, cancel: HTMLButtonElement,
   empty: string, render: (item: T, selecting: boolean) => HTMLElement,
 ) {
   select.hidden = Boolean(selection)
   select.disabled = !entries.length
   remove.hidden = cancel.hidden = !selection
-  let drag: { pointer: number; start: number; initial: Set<T>; moved: boolean } | undefined
+  let drag: { pointer: number; start: number; initial: Set<string>; moved: boolean } | undefined
   const rows = entries.map((item, index) => {
     const row = render(item, Boolean(selection))
     if (!selection) return row
@@ -1148,8 +1150,8 @@ function paintChoices<T>(
     toggle.append(...Array.from(row.childNodes))
     toggle.onclick = event => {
       if (event.detail && drag?.moved) return
-      if (selection.has(item)) selection.delete(item)
-      else selection.add(item)
+      if (selection.has(key(item))) selection.delete(key(item))
+      else selection.add(key(item))
       updateSelection()
     }
     toggle.onpointerdown = event => {
@@ -1166,7 +1168,7 @@ function paintChoices<T>(
       selection.clear()
       for (const entry of drag.initial) selection.add(entry)
       for (const entry of entries.slice(Math.min(drag.start, end), Math.max(drag.start, end) + 1)) {
-        selection.add(entry)
+        selection.add(key(entry))
       }
       updateSelection()
     }
@@ -1175,7 +1177,7 @@ function paintChoices<T>(
     return row
   })
   function updateSelection() {
-    rows.forEach((row, index) => row.firstElementChild?.setAttribute('aria-pressed', String(selection?.has(entries[index]))))
+    rows.forEach((row, index) => row.firstElementChild?.setAttribute('aria-pressed', String(selection?.has(key(entries[index])))))
     const count = selection?.size || 0
     remove.disabled = !count
     remove.textContent = count ? '删除所选（' + count + '）' : '删除所选'
@@ -1186,7 +1188,7 @@ function paintChoices<T>(
 }
 
 function paintHistory() {
-  paintChoices(history, record.sessions.slice().reverse(), selectedHistory,
+  paintChoices(history, record.sessions.slice().reverse(), selectedHistory, item => item.start,
     historySelect, historyDelete, historyCancel, '暂无阅读记录', item => {
       const row = document.createElement('p')
       for (const label of [historyTimeLabel(item), positionLabel(item.from, '　') + ' → ' + positionLabel(item.to, '　')]) {
@@ -1326,18 +1328,10 @@ historyCancel.onclick = () => {
 historyDelete.onclick = () => {
   const selection = selectedHistory
   if (!book || !selection?.size) return
-  const endsSession = Boolean(session && selection.has(session))
+  const endsSession = Boolean(session && selection.has(session.start))
   if (!window.confirm('删除所选的 ' + selection.size + ' 条阅读记录？' +
     (endsSession ? '本次阅读也会结束。' : ''))) return
-  const previous = record.sessions
-  const deleted = record.deleted
-  record.sessions = previous.filter(entry => !selection.has(entry))
-  record.deleted = [...deleted, ...[...selection].map(entry => entry.start)]
-  if (!saveRecord()) {
-    record.sessions = previous
-    record.deleted = deleted
-    return
-  }
+  if (!commitRecord(removeSessions(record, selection))) return
   if (endsSession) session = undefined
   selectedHistory = undefined
   paintSidebar()
@@ -1347,8 +1341,8 @@ historyDelete.onclick = () => {
 
 function paintSidebar() {
   if (selectedHistory) {
-    for (const item of selectedHistory) {
-      if (!record.sessions.includes(item)) selectedHistory.delete(item)
+    for (const start of selectedHistory) {
+      if (!record.sessions.some(item => item.start === start)) selectedHistory.delete(start)
     }
   }
   paintHistory()
@@ -1381,13 +1375,13 @@ function paintNotes() {
   const filter = notesFilter.value
   const visible = record.notes.filter(item => filter === 'all' ||
     (filter === 'underline' ? item.underline : !item.underline))
-  for (const item of selectedNotes || []) {
-    if (!visible.includes(item)) selectedNotes?.delete(item)
+  for (const id of selectedNotes || []) {
+    if (!visible.some(item => item.id === id)) selectedNotes?.delete(id)
   }
   const ordered = visible.sort(({ at: a }, { at: b }) =>
     a.offset - b.offset || a.block - b.block)
   const empty = filter === 'note' ? '暂无笔记' : filter === 'underline' ? '暂无划线' : '暂无笔记与画线'
-  paintChoices(notes, ordered, selectedNotes,
+  paintChoices(notes, ordered, selectedNotes, item => item.id,
     notesSelect, notesDelete, notesCancel, empty, (item, selecting) => {
     const row = document.createElement('div')
     row.dataset.group = noteGroup(item.at)
@@ -1473,7 +1467,7 @@ notesCancel.onclick = () => {
 notesDelete.onclick = () => {
   const selection = selectedNotes
   if (!book || !selection?.size || !window.confirm('删除所选的 ' + selection.size + ' 条记录？')) return
-  if (!removeNotes(selection)) return
+  if (!deleteNotes(selection)) return
   selectedNotes = undefined
   paintNotes()
   if (notesSelect.disabled) notebookPanel.querySelector('summary')?.focus()
@@ -1494,12 +1488,12 @@ function saveLast(id: string | null) {
   saveLocal('lastBook', id && { id, at: new Date().toISOString() })
 }
 
-function saveRecord(sync = onComputer || readerPlatform.android) {
+function saveRecord(next = record, sync = onComputer || readerPlatform.android) {
   if (!book) return
   const sessions = session && !qualifiesForHistory(session)
-    ? record.sessions.filter(item => item !== session)
-    : record.sessions
-  const saved = saveLocal('record.' + book.id, { ...record, sessions })
+    ? next.sessions.filter(item => item !== session)
+    : next.sessions
+  const saved = saveLocal('record.' + book.id, { ...next, sessions })
   if (saved && sync) {
     const id = book.id
     clearTimeout(syncTimers.get(id))
@@ -1515,6 +1509,13 @@ function saveRecord(sync = onComputer || readerPlatform.android) {
     }, 3000))
   }
   return saved
+}
+
+// On a failed save the record in memory stays as it was.
+function commitRecord(next: Record) {
+  if (!saveRecord(next)) return false
+  record = next
+  return true
 }
 
 async function syncRecord(id: string, fromOpen = false) {
@@ -1548,7 +1549,7 @@ async function syncRecord(id: string, fromOpen = false) {
     if (kept) session = kept
     else record.sessions.push(session)
   }
-  saveRecord(false)
+  saveRecord(record, false)
   rebuildUnderlines()
   if (record.notes.some(note => note.free)) readingBlocks.finish()
   const oldNotes = new Set(previous.notes)
@@ -2488,18 +2489,11 @@ function renderExcerptBlocks({ start, end }: Excerpt) {
   }
 }
 
-function removeNotes(selection: Set<Note>) {
-  const previous = record.notes
-  const deleted = record.deleted
-  record.notes = previous.filter(item => !selection.has(item))
-  record.deleted = [...deleted, ...[...selection].map(item => item.id)]
-  if (!saveRecord()) {
-    record.notes = previous
-    record.deleted = deleted
-    return false
-  }
-  if (editingMarginNote && selection.has(editingMarginNote)) closeNoteEditor()
-  const underlinedExcerpts = [...selection].flatMap(item => item.excerpt && (item.underline || item.text) ? [item.excerpt] : [])
+function deleteNotes(ids: ReadonlySet<string>) {
+  const removed = record.notes.filter(item => ids.has(item.id))
+  if (!commitRecord(removeNotes(record, ids))) return false
+  if (editingNoteId && ids.has(editingNoteId)) closeNoteEditor()
+  const underlinedExcerpts = removed.flatMap(item => item.excerpt && (item.underline || item.text) ? [item.excerpt] : [])
   if (underlinedExcerpts.length) {
     rebuildUnderlines()
     for (const excerpt of underlinedExcerpts) renderExcerptBlocks(excerpt)
@@ -2513,32 +2507,19 @@ document.addEventListener('keydown', event => {
       !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || event.key.toLowerCase() !== 'z') return
   const target = event.target
   if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select'))) return
-  const index = record.notes.findLastIndex(item => item.excerpt && item.underline)
-  if (index < 0) return
+  const item = lastUnderline(record)
+  if (!item) return
   event.preventDefault()
   if (event.repeat) return
-  const item = record.notes[index]
-  if (removeNotes(new Set([item]))) {
+  if (deleteNotes(new Set([item.id]))) {
     paintNotes()
     status.textContent = '已撤销画线。'
   }
 })
 
-const precedes = (left: Position, right: Position) =>
-  left.block < right.block || left.block === right.block && left.offset < right.offset
-
-function underlinesIn({ start, end }: Excerpt) {
-  return record.notes.filter(item => item.underline && item.excerpt &&
-    precedes(item.excerpt.start, end) && precedes(start, item.excerpt.end))
-}
-
-function addNote(fields: Omit<Note, 'id' | 'updated'>) {
+function createNote(fields: Omit<Note, 'id' | 'updated'>) {
   const item: Note = { ...fields, id: crypto.randomUUID(), updated: new Date().toISOString() }
-  record.notes.push(item)
-  if (!saveRecord()) {
-    record.notes.pop()
-    return false
-  }
+  if (!commitRecord(addNote(record, item))) return false
   if (item.excerpt && (item.underline || item.text)) {
     indexUnderline(item.excerpt, item.underline ? underlines : noteUnderlines)
     renderExcerptBlocks(item.excerpt)
@@ -2625,7 +2606,7 @@ function openSelectionMenu(x: number, y: number, button: number) {
   }
   freeNoteAction.hidden = !!onSelection
   element('selection-note').hidden = element('selection-underline').hidden = !onSelection
-  element('selection-remove-underline').hidden = !onSelection || !underlinesIn(selected).length
+  element('selection-remove-underline').hidden = !onSelection || !underlinesIn(record, selected).length
   element('selection-ask').hidden = element('selection-translate').hidden = !onComputer || !onSelection
   selectionActions.showPopover()
   positionSelectionActions()
@@ -2675,7 +2656,7 @@ function openNoteEditor(draft: NonNullable<typeof noteDraft>, note?: Note) {
   if (!noteDraft) {
     const before = draft.free ? undefined : marginNoteLineTop(draft.at)
     noteDraft = draft
-    editingMarginNote = note
+    editingNoteId = note?.id
     noteEditorText.value = note?.text ?? ''
     noteEditorDelete.hidden = !note
     element('note-editor-label').textContent = draft.free ? '自由便签' : note ? '编辑笔记' : '做笔记'
@@ -2730,20 +2711,22 @@ function paintMarginNotes() {
         card.append(text)
       } else card.textContent = note.text
       card.toggleAttribute('data-free', !!note.free)
-      card.onclick = () => openNoteEditor({ at: note.at, excerpt: note.excerpt, free: note.free }, note)
+      const saved = { card, note }
+      card.onclick = () => openNoteEditor({ at: saved.note.at, excerpt: saved.note.excerpt, free: saved.note.free }, saved.note)
       if (note.free) {
-        enableFreeNoteDrag(card, note)
-        enableFreeNoteResize(card, size => updateFreeNote(note, { ...note.free!, ...size }, note.at))
+        enableFreeNoteDrag(saved)
+        enableFreeNoteResize(card, size => updateFreeNote(saved, { ...saved.note.free!, ...size }, saved.note.at))
       }
       marginNoteTrack.append(card)
       marginNoteResize.observe(card)
-      savedMarginNotes.push({ card, note })
+      savedMarginNotes.push(saved)
     }
   }
   layoutMarginNotes()
 }
 
-function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
+function enableFreeNoteDrag(saved: typeof savedMarginNotes[number]) {
+  const { card } = saved
   let moved = false
   const edit = card.onclick
   card.onclick = event => {
@@ -2752,15 +2735,17 @@ function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
   }
   enableNoteDrag(card, card, position => {
     const at = currentPosition(content.getBoundingClientRect().top + position.y - content.scrollTop)
-    updateFreeNote(note, { ...note.free, ...position }, at)
+    updateFreeNote(saved, { ...saved.note.free, ...position }, at)
   }, didMove => { moved = didMove })
 }
 
-function updateFreeNote(note: Note, free: FreeNotePosition, at: Position) {
-  const previous = { at: note.at, free: note.free, updated: note.updated }
-  Object.assign(note, { at, free, updated: new Date().toISOString() })
-  if (saveRecord()) paintNotes()
-  else Object.assign(note, previous)
+// The card stays; it moves on to the note's new version.
+function updateFreeNote(saved: typeof savedMarginNotes[number], free: FreeNotePosition, at: Position) {
+  const { id } = saved.note
+  if (commitRecord(editNote(record, id, { at, free }, new Date().toISOString()))) {
+    saved.note = record.notes.find(item => item.id === id)!
+    paintNotes()
+  }
   layoutMarginNotes()
 }
 
@@ -2897,13 +2882,13 @@ function scrollMarginNotes() {
 
 function layoutMarginNotes() {
   const cards: { card: HTMLElement; at: Position; free?: FreeNotePosition }[] = savedMarginNotes.map(({ card, note }) => {
-    card.hidden = note === editingMarginNote
+    card.hidden = note.id === editingNoteId
     if (card.hidden && noteDraft) {
       return { card: noteEditor, at: noteDraft.excerpt?.start ?? noteDraft.at, free: noteDraft.free }
     }
     return { card, at: note.excerpt?.start ?? note.at, free: note.free }
   })
-  if (noteDraft && !editingMarginNote) cards.push({ card: noteEditor, at: noteDraft.at, free: noteDraft.free })
+  if (noteDraft && !editingNoteId) cards.push({ card: noteEditor, at: noteDraft.at, free: noteDraft.free })
   marginNotes.hidden = !cards.length
   marginNotes.toggleAttribute('data-margin', cards.some(({ free }) => !free))
   if (marginNotes.hidden || !content.clientHeight) return
@@ -2936,7 +2921,7 @@ function closeNoteEditor() {
   const { at, free } = noteDraft
   const before = free ? undefined : marginNoteLineTop(at)
   noteDraft = undefined
-  editingMarginNote = undefined
+  editingNoteId = undefined
   noteEditor.hidden = true
   noteEditorText.value = ''
   layoutMarginNotes()
@@ -3001,36 +2986,27 @@ noteEditor.onsubmit = event => {
   if (!book || !noteDraft) return
   const text = noteEditorText.value.trim()
   if (!text) return
-  const note = editingMarginNote
-  if (note) {
-    const previous = { text: note.text, updated: note.updated, at: note.at, free: note.free }
-    if (noteDraft.free) {
-      note.at = noteDraft.at
-      note.free = noteDraft.free
-    }
-    note.text = text
-    note.updated = new Date().toISOString()
-    if (!saveRecord()) {
-      Object.assign(note, previous)
-      return
-    }
+  const id = editingNoteId
+  if (id) {
+    const fields = noteDraft.free ? { text, at: noteDraft.at, free: noteDraft.free } : { text }
+    if (!commitRecord(editNote(record, id, fields, new Date().toISOString()))) return
     paintNotes()
     paintMarginNotes()
-  } else if (!addNote({ ...noteDraft, text })) return
+  } else if (!createNote({ ...noteDraft, text })) return
   closeNoteEditor()
-  const focusTarget = savedMarginNotes.find(item => item.note === note)?.card ?? content
+  const focusTarget = savedMarginNotes.find(item => item.note.id === id)?.card ?? content
   focusTarget.focus({ preventScroll: true })
 }
 noteEditorDelete.onclick = () => {
-  const note = editingMarginNote
-  if (!note || !window.confirm('删除这条笔记？') || !removeNotes(new Set([note]))) return
+  const id = editingNoteId
+  if (!id || !window.confirm('删除这条笔记？') || !deleteNotes(new Set([id]))) return
   paintNotes()
   content.focus({ preventScroll: true })
 }
 
 element('selection-remove-underline').onclick = () => {
   const selected = menuExcerpt
-  if (!book || !selected || !removeNotes(new Set(underlinesIn(selected)))) return
+  if (!book || !selected || !deleteNotes(new Set(underlinesIn(record, selected).map(item => item.id)))) return
   paintNotes()
   selectionActions.hidePopover()
 }
@@ -3038,7 +3014,7 @@ element('selection-remove-underline').onclick = () => {
 element('selection-underline').onclick = () => {
   const selected = menuExcerpt
   if (!book || !selected) return
-  if (!addNote({ text: '', at: selected.start, excerpt: selected, underline: true })) return
+  if (!createNote({ text: '', at: selected.start, excerpt: selected, underline: true })) return
   selectionActions.hidePopover()
 }
 
@@ -3872,7 +3848,7 @@ document.addEventListener('selectionchange', () => {
 aiChatSave.onclick = () => {
   const text = getSelection()?.toString().trim()
   if (!aiChat || !text) return
-  if (addNote({ text, at: aiChat.excerpt.start, excerpt: aiChat.excerpt })) aiChatStatus.textContent = '已存为笔记。'
+  if (createNote({ text, at: aiChat.excerpt.start, excerpt: aiChat.excerpt })) aiChatStatus.textContent = '已存为笔记。'
 }
 
 element('ai-chat-end').onclick = endAiChat
