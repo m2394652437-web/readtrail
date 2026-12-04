@@ -260,7 +260,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   padding-bottom: calc(3rem + var(--margin-note-tail, 0px));
 }
 /* 4px bar inside a 12px grab area */
-#scroll-thumb { position: absolute; z-index: 1; top: 0; left: 0; width: 4px; padding: 0 4px; background: var(--line-strong) content-box; opacity: 0; transition: opacity .3s; touch-action: none; cursor: default; }
+#scroll-thumb { position: absolute; top: 0; left: 0; width: 4px; padding: 0 4px; background: var(--line-strong) content-box; opacity: 0; transition: opacity .3s; touch-action: none; cursor: default; }
 #scroll-thumb:hover, #scroll-thumb[data-on], #scroll-thumb[data-drag] { opacity: 1; transition-duration: .1s; }
 #scroll-thumb[data-drag] { background-color: var(--ink-3); }
 
