@@ -973,8 +973,13 @@ function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
   if (!pile.length) icon.classList.add('shelf-empty')
   // The first child is the bottom layer, so later layers paint on top.
-  for (const layer of pile.reverse()) {
+  // Each folder leans its own way, the same on every repaint.
+  let seed = 2166136261
+  for (const char of group.id) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619)
+  const tilts = [-4 - (seed >>> 8) % 6, 3 + (seed >>> 16) % 6, (seed >>> 24) % 5 - 2]
+  for (const [index, layer] of pile.reverse().entries()) {
     const cover = shelfCover(layer.bookId)
+    cover.style.setProperty('--tilt', tilts[index] + 'deg')
     if (layer.bundle) {
       const tape = document.createElement('span')
       tape.className = 'shelf-tape'
