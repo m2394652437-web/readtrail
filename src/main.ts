@@ -5,7 +5,7 @@ import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
 import { addNote, editNote, lastUnderline, removeNotes, removeSessions, underlinesIn } from './notes.js'
-import { addGroup, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
+import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
@@ -942,6 +942,19 @@ function showFolderActions(event: MouseEvent, anchor: HTMLButtonElement, group: 
   showShelfTileActions(event, anchor, removeShelfFolder)
 }
 
+function shelfCover(id?: string) {
+  const cover = document.createElement('span')
+  cover.className = 'shelf-cover'
+  cover.setAttribute('aria-hidden', 'true')
+  if (id?.startsWith('pdf-')) {
+    cover.dataset.pdfId = id
+    pdfCoverObserver.observe(cover)
+  } else if (id?.startsWith('epub-')) {
+    void loadShelfCover(id, cover).catch(() => {})
+  }
+  return cover
+}
+
 function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const button = document.createElement('button')
   button.type = 'button'
@@ -949,6 +962,19 @@ function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const icon = document.createElement('span')
   icon.className = 'shelf-folder'
   icon.setAttribute('aria-hidden', 'true')
+  const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
+  if (!pile.length) icon.classList.add('shelf-empty')
+  // The first child is the bottom layer, so later layers paint on top.
+  for (const layer of pile.reverse()) {
+    const cover = shelfCover(layer.bookId)
+    if (layer.bundle) {
+      const tape = document.createElement('span')
+      tape.className = 'shelf-tape'
+      cover.classList.add('shelf-bundle')
+      cover.append(tape)
+    }
+    icon.append(cover)
+  }
   const title = document.createElement('span')
   title.className = 'shelf-title'
   title.textContent = group.name
@@ -997,15 +1023,7 @@ function paintLibrary() {
     button.setAttribute('aria-keyshortcuts', 'Alt+ArrowLeft Alt+ArrowRight Shift+F10')
     button.onkeydown = event => moveShelfTileByKey(button, event)
     const displayName = bookDisplayName(info.name)
-    const cover = document.createElement('span')
-    cover.className = 'shelf-cover'
-    cover.setAttribute('aria-hidden', 'true')
-    if (info.id.startsWith('pdf-')) {
-      cover.dataset.pdfId = info.id
-      pdfCoverObserver.observe(cover)
-    } else if (info.id.startsWith('epub-')) {
-      void loadShelfCover(info.id, cover).catch(() => {})
-    }
+    const cover = shelfCover(info.id)
     const title = document.createElement('span')
     title.className = 'shelf-title'
     title.textContent = displayName
