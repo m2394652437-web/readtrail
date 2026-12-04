@@ -963,6 +963,31 @@ function shelfCover(id?: string) {
   return cover
 }
 
+// Opening a folder spreads its pile: each cover flies to its tile in the folder's grid.
+function openFolderPile(icon: HTMLElement, group: ShelfGroup) {
+  const open = () => {
+    openShelfGroup(group.id)
+    focusCurrentShelf()
+  }
+  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return open()
+  const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
+  const covers = [...icon.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse()
+  covers.forEach((cover, index) => cover.style.viewTransitionName = 'shelf-pile-' + index)
+  const named: HTMLElement[] = []
+  const transition = document.startViewTransition(() => {
+    open()
+    pile.forEach((layer, index) => {
+      const tile = layer.groupId
+        ? document.querySelector<HTMLElement>(`#books > button[data-group-id="${CSS.escape(layer.groupId)}"] > .shelf-folder`)
+        : layer.bookId && document.querySelector<HTMLElement>(`#books > button[data-id="${CSS.escape(layer.bookId)}"] > .shelf-cover`)
+      if (!tile) return
+      tile.style.viewTransitionName = 'shelf-pile-' + index
+      named.push(tile)
+    })
+  })
+  void transition.finished.finally(() => { for (const tile of named) tile.style.viewTransitionName = '' }).catch(() => {})
+}
+
 function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const button = document.createElement('button')
   button.type = 'button'
@@ -993,10 +1018,7 @@ function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   title.textContent = group.name
   button.append(icon, title)
   button.setAttribute('aria-label', '打开文件夹「' + group.name + '」')
-  button.onclick = () => {
-    openShelfGroup(group.id)
-    focusCurrentShelf()
-  }
+  button.onclick = () => openFolderPile(icon, group)
   button.oncontextmenu = event => {
     // A long press on a folder tile drags it; touch reaches this menu from the tree instead.
     if (event instanceof PointerEvent && event.pointerType === 'touch') event.preventDefault()
