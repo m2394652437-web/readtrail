@@ -800,9 +800,42 @@ function openShelfGroup(groupId: string, remember = true) {
   if (group) for (const item of [undefined, ...groupPath(shelfGroups, group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
   finishShelfSelectionBox()
   if (groupId !== shelfFilter) selectedShelfBooks?.clear()
+  const left = currentShelfGroup()
+  const leaving = [...shelfGrid.querySelectorAll<HTMLElement>(':scope > button > .shelf-cover, :scope > button > .shelf-folder')]
+    .map(cover => ({ cover, rect: cover.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.bottom > 0 && rect.top < innerHeight)
   shelfFilter = groupId
   showShelfGroupStatus('')
   paintLibrary()
+  if (left) closeFolderPile(left, leaving)
+}
+
+// Leaving a folder for one of its ancestors gathers its visible tiles back into its pile.
+function closeFolderPile(left: ShelfGroup, leaving: { cover: HTMLElement; rect: DOMRect }[]) {
+  if (!leaving.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const path = groupPath(shelfGroups, left)
+  const at = path.findIndex(item => item.id === shelfFilter)
+  const shown = at < 0 ? shelfFilter === allShelfGroups ? path[0] : undefined : path[at + 1]
+  const pile = shown && shelfGrid.querySelector<HTMLElement>(`:scope > button[data-group-id="${CSS.escape(shown.id)}"] > .shelf-folder`)
+  if (!pile) return
+  const to = pile.getBoundingClientRect()
+  const tilts = [...pile.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
+  // The old covers are already out of the grid; they fly in a fixed layer above it.
+  const layer = document.createElement('div')
+  layer.setAttribute('aria-hidden', 'true')
+  layer.style.cssText = 'position: fixed; inset: 0; z-index: 5; pointer-events: none'
+  document.body.append(layer)
+  const flights = leaving.map(({ cover, rect }, index) => {
+    cover.style.cssText += `; position: fixed; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; margin: 0; z-index: ${leaving.length - index}`
+    layer.append(cover)
+    const x = to.x + to.width / 2 - rect.x - rect.width / 2
+    const y = to.y + to.height / 2 - rect.y - rect.height / 2
+    const end = `translate(${x}px, ${y}px) scale(${to.width / rect.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
+    const delay = Math.min(leaving.length - 1 - index, 12) * 30
+    return cover.animate([{ transform: 'none' }, { transform: end, opacity: 1, offset: .85 }, { transform: end, opacity: 0 }],
+      { duration: 400, delay, easing: 'cubic-bezier(.4, 0, .6, 1)', fill: 'both' }).finished
+  })
+  void Promise.allSettled(flights).then(() => layer.remove())
 }
 
 addEventListener('popstate', event => {
