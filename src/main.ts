@@ -4,7 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { closeSession, idleLimit, keepLiveSession, openSession, placePosition, qualifiesForHistory, storedRecord } from './reading-clock.js'
+import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
 import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
 import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
@@ -202,13 +202,7 @@ let menuRange: Range | undefined
 let underlines: Marks = new Map()
 let noteUnderlines: Marks = new Map()
 let openRevision = 0
-let openingRecordView: {
-  id: string
-  position: Position
-  pending: boolean
-  moved: boolean
-  needsRestore: boolean
-} | undefined
+let openingRecordView: Opening | undefined
 let searchRevision = 0
 let scrollTimer: number | undefined
 let idleTimer: number | undefined
@@ -1606,33 +1600,21 @@ async function syncRecord(id: string, fromOpen = false) {
     saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
     return
   }
-  // An older response for the same book can arrive after the book was reopened.
-  const opening = openingRecordView?.id === id && (fromOpen || openingRecordView.pending)
-    ? openingRecordView : undefined
-  const visiblePosition = opening && !element('local-layout').hidden ? currentPosition() : undefined
-  const samePosition = (a: Position, b: Position) =>
-    a.block === b.block && a.offset === b.offset && a.chapter === b.chapter
-  const moved = opening && visiblePosition && !samePosition(visiblePosition, opening.position)
+  const opening = openingFor(openingRecordView, id, fromOpen)
+  const visible = opening && !element('local-layout').hidden ? currentPosition() : undefined
   // The scroll handler may still be waiting to checkpoint a recent move.
-  if (moved) checkpoint()
-  const keepPosition = opening && (opening.moved || moved || renderedHit)
+  if (movedSinceOpen(opening, visible)) checkpoint()
   const previous = record
-  record = mergeRecord(record, remote)
-  if (keepPosition) {
-    record.position = previous.position
-    record.positionAt = previous.positionAt
-  }
-  record = keepLiveSession(record, previous, liveStart)
+  const synced = syncedRecord(previous, mergeRecord(previous, remote), liveStart, opening, visible, Boolean(renderedHit))
+  record = synced.record
   saveRecord(record, false)
   rebuildUnderlines()
   if (record.notes.some(note => note.free)) readingBlocks.finish()
   for (const excerpt of redrawnExcerpts(previous, record)) renderExcerptBlocks(excerpt)
-  if (opening && !keepPosition) {
-    if (!visiblePosition) opening.needsRestore = true
-    else if (!samePosition(visiblePosition, record.position)) {
-      restorePosition(record.position, false)
-      opening.position = currentPosition()
-    }
+  if (synced.restore === 'later') opening!.needsRestore = true
+  else if (synced.restore === 'now') {
+    restorePosition(record.position, false)
+    opening!.position = currentPosition()
   }
   paintNotes()
   paintMarginNotes()

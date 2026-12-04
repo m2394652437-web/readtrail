@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { idleLimit, qualifiesForHistory, openSession, placePosition, closeSession, storedRecord, keepLiveSession } from '../src/reading-clock.ts'
+import { idleLimit, qualifiesForHistory, openSession, placePosition, closeSession, storedRecord, keepLiveSession, samePosition, openingFor, movedSinceOpen, syncedRecord } from '../src/reading-clock.ts'
 
 const p = (block, offset = 0) => ({ block, offset })
 const epoch = new Date(0).toISOString()
@@ -90,4 +90,74 @@ test('keepLiveSession brings back a running session the merge dropped', () => {
   const r = untouched(merged, r => keepLiveSession(r, previous, at(0)))
   assert.deepEqual(r.sessions.map(item => item.start), [at(-30), at(0)])
   assert.equal(r.sessions[1], previous.sessions[1])
+})
+
+const view = (fields = {}) => ({ id: 'b', position: p(3, 4), pending: true, moved: false, needsRestore: false, ...fields })
+const local = () => ({ ...rec([old, live()]), positionAt: at(1) })
+// Merged with a phone that read on to block 9 and has not seen the running session.
+const remote = () => ({ position: p(9), positionAt: at(5), sessions: [old], notes: [], deleted: [] })
+
+test('samePosition compares the chapter too', () => {
+  assert.equal(samePosition(p(3, 4), p(3, 4)), true)
+  assert.equal(samePosition(p(3, 4), p(3, 5)), false)
+  assert.equal(samePosition(p(3, 4), { ...p(3, 4), chapter: 1 }), false)
+})
+
+test('openingFor takes the response sent on open, or any while that one is out', () => {
+  assert.equal(openingFor(undefined, 'b', true), undefined)
+  assert.equal(openingFor(view(), 'c', true), undefined)
+  const settled = view({ pending: false })
+  assert.equal(openingFor(settled, 'b', false), undefined)
+  assert.equal(openingFor(settled, 'b', true), settled)
+  const pending = view()
+  assert.equal(openingFor(pending, 'b', false), pending)
+})
+
+test('movedSinceOpen compares the screen with the opening position', () => {
+  assert.equal(movedSinceOpen(undefined, p(5)), false)
+  assert.equal(movedSinceOpen(view(), undefined), false)
+  assert.equal(movedSinceOpen(view(), p(3, 4)), false)
+  assert.equal(movedSinceOpen(view(), p(5)), true)
+})
+
+test('syncedRecord outside opening takes the merged position and moves nothing', () => {
+  const { record, restore } = syncedRecord(local(), remote(), at(0), undefined, undefined, false)
+  assert.deepEqual(record.position, p(9))
+  assert.equal(record.positionAt, at(5))
+  assert.equal(restore, undefined)
+})
+
+test('syncedRecord while opening follows the merged position', () => {
+  const now = syncedRecord(local(), remote(), at(0), view(), p(3, 4), false)
+  assert.deepEqual(now.record.position, p(9))
+  assert.equal(now.restore, 'now')
+  // The reading view is hidden: restore on entering it.
+  assert.equal(syncedRecord(local(), remote(), at(0), view(), undefined, false).restore, 'later')
+  // Already there.
+  assert.equal(syncedRecord(local(), remote(), at(0), view({ position: p(9) }), p(9), false).restore, undefined)
+})
+
+test('syncedRecord keeps the local position after a move or with a search hit on screen', () => {
+  for (const [opening, visible, searching] of [
+    [view({ moved: true }), p(3, 4), false],
+    [view(), p(5), false],
+    [view(), p(3, 4), true],
+    [view({ moved: true }), undefined, false],
+  ]) {
+    const { record, restore } = syncedRecord(local(), remote(), at(0), opening, visible, searching)
+    assert.deepEqual(record.position, p(3, 4))
+    assert.equal(record.positionAt, at(1))
+    assert.equal(restore, undefined)
+  }
+})
+
+test('syncedRecord brings back the running session and leaves its inputs as they were', () => {
+  const previous = local()
+  const merged = remote()
+  const opening = view()
+  const copies = structuredClone([previous, merged, opening])
+  const { record } = syncedRecord(previous, merged, at(0), opening, p(5), true)
+  assert.deepEqual([previous, merged, opening], copies)
+  assert.deepEqual(record.sessions, [old, live()])
+  assert.equal(record.sessions[1], previous.sessions[1])
 })

@@ -39,3 +39,31 @@ export function keepLiveSession(merged: Record, previous: Record, live: string |
   return !session || merged.sessions.some(item => item.start === live)
     ? merged : { ...merged, sessions: [...merged.sessions, session] }
 }
+
+export function samePosition(a: Position, b: Position) {
+  return a.block === b.block && a.offset === b.offset && a.chapter === b.chapter
+}
+
+// The book as it was when it opened, while the sync sent then is still out.
+export type Opening = { id: string; position: Position; pending: boolean; moved: boolean; needsRestore: boolean }
+
+// An older response for the same book can arrive after the book was reopened.
+export function openingFor(view: Opening | undefined, id: string, fromOpen: boolean) {
+  return view?.id === id && (fromOpen || view.pending) ? view : undefined
+}
+
+// `visible` is the position on screen, none while the reading view is hidden.
+export function movedSinceOpen(opening: Opening | undefined, visible: Position | undefined) {
+  return Boolean(opening && visible && !samePosition(visible, opening.position))
+}
+
+// `merged` is `previous` merged with the remote record. While opening, a move or a search hit on screen
+// keeps the local position; otherwise the view follows the merged one, now or on entering the reading view.
+export function syncedRecord(previous: Record, merged: Record, live: string | undefined,
+  opening: Opening | undefined, visible: Position | undefined, searching: boolean) {
+  const keep = opening && (opening.moved || movedSinceOpen(opening, visible) || searching)
+  const record = keepLiveSession(keep ? { ...merged, position: previous.position, positionAt: previous.positionAt } : merged,
+    previous, live)
+  const restore = !opening || keep ? undefined : !visible ? 'later' : samePosition(visible, record.position) ? undefined : 'now'
+  return { record, restore }
+}
