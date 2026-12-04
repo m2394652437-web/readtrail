@@ -420,22 +420,44 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .shelf-folder {
   position: relative; display: block; aspect-ratio: 2 / 3; margin-bottom: .5rem;
 }
-.shelf-folder::before, .shelf-folder::after { content: ''; position: absolute; left: 4%; }
-.shelf-folder::before {
-  right: 4%; top: 21%; bottom: 17%; background: #c39555;
-  clip-path: polygon(0 0, 41% 0, 51% 13%, 100% 13%, 100% 100%, 0 100%);
+.shelf-folder > .shelf-cover {
+  position: absolute; left: 15%; bottom: 9%; width: 70%; margin: 0;
+  transform-origin: 50% 90%; transition: transform .4s cubic-bezier(.2, .8, .2, 1);
 }
-.shelf-folder::after {
-  left: 2%; right: 2%; top: 35%; bottom: 17%; border: 1px solid #c99b56;
-  background: linear-gradient(155deg, #f8dba4, #e7b877);
-  box-shadow: 0 6px 12px -4px #64462155;
+/* document order: bottom, middle, top */
+.shelf-folder > .shelf-cover:nth-of-type(1) { transform: rotate(-7deg); }
+.shelf-folder > .shelf-cover:nth-of-type(2) { transform: rotate(5deg); transition-delay: .04s; }
+.shelf-folder > .shelf-cover:nth-of-type(3) { transform: rotate(-1deg); transition-delay: .08s; }
+.shelf-grid > button:hover .shelf-folder > .shelf-cover:nth-of-type(1) { transform: translateX(-6%) rotate(-15deg); }
+.shelf-grid > button:hover .shelf-folder > .shelf-cover:nth-of-type(2) { transform: translateX(6%) rotate(12deg); }
+.shelf-grid > button:hover .shelf-folder > .shelf-cover:nth-of-type(3) { transform: translateY(-6%) rotate(-1deg); }
+.shelf-grid > button.drop-target .shelf-folder > .shelf-cover:nth-of-type(1) { transform: translateX(-12%) rotate(-22deg); }
+.shelf-grid > button.drop-target .shelf-folder > .shelf-cover:nth-of-type(2) { transform: translateX(12%) rotate(19deg); }
+.shelf-grid > button.drop-target .shelf-folder > .shelf-cover:nth-of-type(3) { transform: translateY(-10%) rotate(-1deg); }
+/* a subfolder: a book tied with cloth tape, two page edges below */
+.shelf-folder > .shelf-bundle {
+  overflow: visible;
+  box-shadow: 0 2px 0 -1px #f4efe3, 0 3px 0 -1px #0003, 0 5px 0 -1px #ece5d4, 0 6px 0 -1px #0003, 0 8px 12px -3px #0006;
 }
-.shelf-grid > button:hover .shelf-folder::after,
-.shelf-grid > button.drop-target .shelf-folder::after { background: linear-gradient(155deg, #ffe5b0, #efc486); }
+.shelf-tape {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background:
+    linear-gradient(90deg, #0000 61%, #0002 61% 62%, #e9dcbc 62% 70%, #0002 70% 71%, #0000 71%),
+    linear-gradient(#0000 63%, #0002 63% 64%, #e9dcbc 64% 69%, #0002 69% 70%, #0000 70%);
+}
+.shelf-tape::before {
+  content: ''; position: absolute; left: 60%; top: 60%; width: 13%; height: 13%;
+  background: #e9dcbc; box-shadow: inset 0 0 0 1px #0002;
+}
+.shelf-empty::before {
+  content: ''; position: absolute; left: 15%; bottom: 9%; width: 70%; aspect-ratio: 2 / 3;
+  box-sizing: border-box; border: 1.5px dashed var(--line-strong);
+}
 .shelf-grid > button.drop-target .shelf-folder,
 .shelf-grid > button:focus-visible .shelf-folder { outline: 2px solid var(--accent); outline-offset: 3px; }
 .shelf-grid > button[data-group-id][aria-keyshortcuts] { user-select: none; -webkit-touch-callout: none; }
-.shelf-grid > button.lifted .shelf-folder { transform: translateY(-4px) scale(1.04); }
+.shelf-folder { transition: transform .2s; }
+.shelf-grid > button.lifted .shelf-folder { transform: translateY(-6px) scale(1.06); }
 .shelf-drag-handle { display: none; }
 @media (any-pointer: coarse) {
   .shelf-drag-handle {
@@ -459,13 +481,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   background: var(--surface); color: transparent; font-size: 1rem; font-weight: 700;
 }
 .shelf-grid > button[aria-pressed="true"] .shelf-selection-mark { background: var(--accent); color: var(--surface); }
-.shelf-grid > button.shelf-selection-preview .shelf-cover,
-.shelf-grid > button[aria-pressed="true"] .shelf-cover { outline: 2px solid var(--accent); }
-.shelf-grid > button:hover .shelf-cover { transform: translateY(-3px); box-shadow: 0 2px 4px #2a26191f, 0 14px 24px -6px #2a261940; }
+.shelf-grid > button.shelf-selection-preview > .shelf-cover,
+.shelf-grid > button[aria-pressed="true"] > .shelf-cover { outline: 2px solid var(--accent); }
+.shelf-grid > button:hover > .shelf-cover { transform: translateY(-3px); box-shadow: 0 2px 4px #2a26191f, 0 14px 24px -6px #2a261940; }
 .shelf-grid > button.lifted { position: relative; z-index: 1; cursor: grabbing; }
-.shelf-grid > button.lifted .shelf-cover { transform: translateY(-6px) scale(1.06) rotate(-1.5deg); box-shadow: 0 4px 8px #2a26192e, 0 24px 36px -8px #2a26195c; }
+.shelf-grid > button.lifted > .shelf-cover { transform: translateY(-6px) scale(1.06) rotate(-1.5deg); box-shadow: 0 4px 8px #2a26192e, 0 24px 36px -8px #2a26195c; }
 .shelf-grid > button:focus-visible { outline: 0; }
-.shelf-grid > button:focus-visible .shelf-cover { outline: 2px solid var(--accent); outline-offset: 3px; }
+.shelf-grid > button:focus-visible > .shelf-cover { outline: 2px solid var(--accent); outline-offset: 3px; }
 .shelf-title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.4; font-size: .875rem; color: var(--ink); }
 .shelf-grid > button[aria-current] .shelf-title { color: var(--accent); font-weight: 600; }
 .shelf-grid > button[aria-current] .shelf-title::before { content: '在读 · '; font-weight: 400; }
@@ -502,6 +524,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #epub-note[open]::backdrop { animation: fade .2s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   *, *::backdrop { animation: none !important; }
+  .shelf-folder, .shelf-folder > .shelf-cover { transition: none; }
 }
 
 @media (max-width: 600px) {
