@@ -963,29 +963,27 @@ function shelfCover(id?: string) {
   return cover
 }
 
-// Opening a folder spreads its pile: each cover flies to its tile in the folder's grid.
+// Opening a folder spreads its pile: every tile flies out from where the pile stood.
 function openFolderPile(icon: HTMLElement, group: ShelfGroup) {
-  const open = () => {
-    openShelfGroup(group.id)
-    focusCurrentShelf()
-  }
-  if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return open()
-  const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
-  const covers = [...icon.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse()
-  covers.forEach((cover, index) => cover.style.viewTransitionName = 'shelf-pile-' + index)
-  const named: HTMLElement[] = []
-  const transition = document.startViewTransition(() => {
-    open()
-    pile.forEach((layer, index) => {
-      const tile = layer.groupId
-        ? document.querySelector<HTMLElement>(`#books > button[data-group-id="${CSS.escape(layer.groupId)}"] > .shelf-folder`)
-        : layer.bookId && document.querySelector<HTMLElement>(`#books > button[data-id="${CSS.escape(layer.bookId)}"] > .shelf-cover`)
-      if (!tile) return
-      tile.style.viewTransitionName = 'shelf-pile-' + index
-      named.push(tile)
-    })
+  const from = icon.getBoundingClientRect()
+  const tilts = [...icon.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
+  openShelfGroup(group.id)
+  focusCurrentShelf()
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const tiles = [...document.querySelectorAll<HTMLElement>('#books > button')]
+  tiles.forEach((tile, index) => {
+    const cover = tile.querySelector<HTMLElement>(':scope > .shelf-cover, :scope > .shelf-folder')
+    if (!cover) return
+    const to = cover.getBoundingClientRect()
+    const x = from.x + from.width / 2 - to.x - to.width / 2
+    const y = from.y + from.height / 2 - to.y - to.height / 2
+    const start = `translate(${x}px, ${y}px) scale(${from.width / to.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
+    const timing: KeyframeAnimationOptions = { duration: 450, delay: Math.min(index, 12) * 30, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' }
+    // The first tile starts on top, as it lay in the pile.
+    const zIndex = String(tiles.length - index)
+    cover.animate([{ transform: start, zIndex }, { transform: 'none', zIndex }], timing)
+    tile.querySelector(':scope > .shelf-title')?.animate([{ opacity: 0 }, { opacity: 1 }], timing)
   })
-  void transition.finished.finally(() => { for (const tile of named) tile.style.viewTransitionName = '' }).catch(() => {})
 }
 
 function shelfFolderButton(group: ShelfGroup, sortable: boolean) {

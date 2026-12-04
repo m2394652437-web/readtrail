@@ -89,8 +89,7 @@ export function shelfDrop(dragged: number, target: DropTarget | undefined, x: nu
   if (target.index + (after ? 1 : -1) !== dragged) return after ? 'after' : 'before'
 }
 
-// groupId names the subfolder a bundle layer stands for.
-export type PileLayer = { bookId?: string; groupId?: string; bundle: boolean }
+export type PileLayer = { bookId?: string; bundle: boolean }
 
 // Same order as the folder's own grid: subfolders, then books, then the saved order.
 function folderTiles(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, id: string) {
@@ -113,9 +112,8 @@ export function folderPile(groups: ShelfGroup[], books: ShelfBook[], orders: Rec
   }
   const layers = folderTiles(groups, books, orders, group.id).slice(0, 3).map((key): PileLayer => {
     if (key.startsWith('book:')) return { bookId: key.slice(5), bundle: false }
-    const groupId = key.slice(6)
-    const bookId = firstBook(groupId)
-    return bookId ? { bookId, groupId, bundle: true } : { groupId, bundle: true }
+    const bookId = firstBook(key.slice(6))
+    return bookId ? { bookId, bundle: true } : { bundle: true }
   })
   if (!layers.length) return []
   while (layers.length < 3) layers.push({ bundle: false })

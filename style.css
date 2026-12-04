@@ -459,10 +459,6 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .shelf-grid > button:focus-visible .shelf-folder { outline: 2px solid var(--accent); outline-offset: 3px; }
 .shelf-grid > button[data-group-id][aria-keyshortcuts] { user-select: none; -webkit-touch-callout: none; }
 .shelf-folder { transition: transform .2s; }
-/* opening a folder: its pile spreads into the grid */
-::view-transition-group(*) { animation-duration: .45s; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
-::view-transition-group(shelf-pile-1) { animation-delay: .04s; }
-::view-transition-group(shelf-pile-2) { animation-delay: .08s; }
 .shelf-grid > button.lifted .shelf-folder { transform: translateY(-6px) scale(1.06); }
 .shelf-drag-handle { display: none; }
 @media (any-pointer: coarse) {
