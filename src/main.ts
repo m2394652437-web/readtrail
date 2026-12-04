@@ -4,7 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { addNote, editNote, lastUnderline, removeNotes, removeSessions, underlinesIn } from './notes.js'
+import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
 import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
@@ -197,8 +197,8 @@ let searchDocumentId: string | undefined
 let renderedHit: Hit | undefined
 let menuExcerpt: Excerpt | undefined
 let menuRange: Range | undefined
-const underlines = new Map<number, { start: number; end: number }[]>()
-const noteUnderlines: typeof underlines = new Map()
+let underlines: Marks = new Map()
+let noteUnderlines: Marks = new Map()
 let openRevision = 0
 let openingRecordView: {
   id: string
@@ -1636,14 +1636,7 @@ async function syncRecord(id: string, fromOpen = false) {
   saveRecord(record, false)
   rebuildUnderlines()
   if (record.notes.some(note => note.free)) readingBlocks.finish()
-  const oldNotes = new Set(previous.notes)
-  const newNotes = new Set(record.notes)
-  for (const note of previous.notes) {
-    if (!newNotes.has(note) && note.excerpt && (note.underline || note.text)) renderExcerptBlocks(note.excerpt)
-  }
-  for (const note of record.notes) {
-    if (!oldNotes.has(note) && note.excerpt && (note.underline || note.text)) renderExcerptBlocks(note.excerpt)
-  }
+  for (const excerpt of redrawnExcerpts(previous, record)) renderExcerptBlocks(excerpt)
   if (opening && !keepPosition) {
     if (!visiblePosition) opening.needsRestore = true
     else if (!samePosition(visiblePosition, record.position)) {
@@ -2539,28 +2532,10 @@ function readSelection(): Excerpt | undefined {
   if (start && end && text) return { start, end, text }
 }
 
-function indexUnderline({ start, end }: Excerpt, marks: typeof underlines) {
-  if (!book) return
-  for (let index = start.block; index <= end.block && index < book.blocks.length; index++) {
-    const block = book.blocks[index]
-    const from = index === start.block ? start.offset - block.offset : 0
-    const to = index === end.block ? end.offset - block.offset : block.text.length
-    if (from >= to) continue
-    const ranges = marks.get(index) || []
-    ranges.push({ start: from, end: to })
-    ranges.sort((left, right) => left.start - right.start)
-    marks.set(index, ranges)
-  }
-}
-
 function rebuildUnderlines() {
-  underlines.clear()
-  noteUnderlines.clear()
-  for (const item of record.notes) {
-    if (item.excerpt && (item.underline || item.text)) {
-      indexUnderline(item.excerpt, item.underline ? underlines : noteUnderlines)
-    }
-  }
+  const marks = underlineMarks(record, book?.blocks ?? [])
+  underlines = marks.underlines
+  noteUnderlines = marks.notes
 }
 
 function renderExcerptBlocks({ start, end }: Excerpt) {
@@ -2574,14 +2549,11 @@ function renderExcerptBlocks({ start, end }: Excerpt) {
 }
 
 function deleteNotes(ids: ReadonlySet<string>) {
-  const removed = record.notes.filter(item => ids.has(item.id))
+  const previous = record
   if (!commitRecord(removeNotes(record, ids))) return false
   if (editingNoteId && ids.has(editingNoteId)) closeNoteEditor()
-  const underlinedExcerpts = removed.flatMap(item => item.excerpt && (item.underline || item.text) ? [item.excerpt] : [])
-  if (underlinedExcerpts.length) {
-    rebuildUnderlines()
-    for (const excerpt of underlinedExcerpts) renderExcerptBlocks(excerpt)
-  }
+  rebuildUnderlines()
+  for (const excerpt of redrawnExcerpts(previous, record)) renderExcerptBlocks(excerpt)
   paintMarginNotes()
   return true
 }
@@ -2603,11 +2575,10 @@ document.addEventListener('keydown', event => {
 
 function createNote(fields: Omit<Note, 'id' | 'updated'>) {
   const item: Note = { ...fields, id: crypto.randomUUID(), updated: new Date().toISOString() }
+  const previous = record
   if (!commitRecord(addNote(record, item))) return false
-  if (item.excerpt && (item.underline || item.text)) {
-    indexUnderline(item.excerpt, item.underline ? underlines : noteUnderlines)
-    renderExcerptBlocks(item.excerpt)
-  }
+  rebuildUnderlines()
+  for (const excerpt of redrawnExcerpts(previous, record)) renderExcerptBlocks(excerpt)
   paintSidebar()
   paintMarginNotes()
   return true

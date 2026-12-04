@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addNote, removeNotes, editNote, removeSessions, underlinesIn, lastUnderline } from '../src/notes.ts'
+import { addNote, removeNotes, editNote, removeSessions, underlinesIn, lastUnderline, underlineMarks, redrawnExcerpts } from '../src/notes.ts'
 
 const p = (block, offset = 0) => ({ block, offset })
 const epoch = new Date(0).toISOString()
@@ -80,4 +80,45 @@ test('underlinesIn finds underlines overlapping the excerpt', () => {
 test('lastUnderline is the latest underline, or nothing', () => {
   assert.equal(lastUnderline(rec()).id, 'u2')
   assert.equal(lastUnderline({ ...rec(), notes: [] }), undefined)
+})
+
+// Blocks 0..6, each 10 characters long, laid end to end.
+const blocks = Array.from({ length: 7 }, (_, index) => ({ text: 'x'.repeat(10), offset: index * 10 }))
+const at = (block, offset = 0) => p(block, block * 10 + offset)
+const entries = marks => Object.fromEntries(marks)
+
+test('underlineMarks splits excerpts into block ranges, underlines apart from notes', () => {
+  const note = (id, from, to, fields) => ({ id, updated: epoch, text: '', at: from, excerpt: excerpt(from, to), ...fields })
+  const r = { ...rec(), notes: [
+    note('cross', at(1, 4), at(3, 2), { underline: true }),
+    note('late', at(4, 6), at(4, 9), { underline: true }),
+    note('early', at(4, 1), at(4, 3), { underline: true }),
+    note('end', at(5, 8), at(6, 0), { underline: true }),
+    note('text', at(4, 2), at(4, 5), { text: 'n' }),
+    note('blank', at(2), at(2, 5)),
+    note('outside', at(6, 5), at(9, 1), { underline: true }),
+  ] }
+  const { underlines, notes } = underlineMarks(r, blocks)
+  assert.deepEqual(entries(underlines), {
+    1: [{ start: 4, end: 10 }], 2: [{ start: 0, end: 10 }], 3: [{ start: 0, end: 2 }],
+    4: [{ start: 1, end: 3 }, { start: 6, end: 9 }],
+    // Ending at the start of block 6 leaves it empty, and blocks past the book are skipped.
+    5: [{ start: 8, end: 10 }], 6: [{ start: 5, end: 10 }],
+  })
+  // A note without text, or without an excerpt, is not drawn.
+  assert.deepEqual(entries(notes), { 4: [{ start: 2, end: 5 }] })
+})
+
+test('redrawnExcerpts lists the drawn notes added, removed or replaced', () => {
+  const before = rec()
+  const added = { id: 'u3', updated: later, text: '', at: p(7), excerpt: excerpt(p(7), p(8)), underline: true }
+  const replaced = { ...before.notes[4], text: 'changed' }
+  const after = { ...before, notes: [before.notes[0], before.notes[2], before.notes[3], replaced, added] }
+  assert.deepEqual(redrawnExcerpts(before, after), [before.notes[1].excerpt, before.notes[4].excerpt, replaced.excerpt, added.excerpt])
+  // Unchanged notes, and notes not drawn in the book, are left out.
+  assert.deepEqual(redrawnExcerpts(before, { ...before, notes: [...before.notes] }), [])
+  const plain = { id: 'b', updated: later, text: 'b', at: p(7) }
+  const free = { id: 'g', updated: later, text: 'g', at: p(7), free: { x: 0, y: 0 } }
+  const blank = { id: 'e', updated: later, text: '', at: p(7), excerpt: excerpt(p(7), p(8)) }
+  assert.deepEqual(redrawnExcerpts(before, { ...before, notes: [...before.notes, plain, free, blank] }), [])
 })
