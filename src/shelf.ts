@@ -88,3 +88,34 @@ export function shelfDrop(dragged: number, target: DropTarget | undefined, x: nu
   const after = target.folder ? x >= target.left + target.width / 2 : target.index > dragged
   if (target.index + (after ? 1 : -1) !== dragged) return after ? 'after' : 'before'
 }
+
+export type PileLayer = { bookId?: string; bundle: boolean }
+
+// Same order as the folder's own grid: subfolders, then books, then the saved order.
+function folderTiles(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, id: string) {
+  const keys = [
+    ...groups.filter(g => g.parentId === id).map(g => `group:${g.id}`),
+    ...books.filter(b => b.groupId === id).map(b => `book:${b.id}`),
+  ]
+  return orderTiles(keys, orders[id] ?? [])
+}
+
+export function folderPile(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, group: ShelfGroup): PileLayer[] {
+  const seen = new Set([group.id])
+  const firstBook = (id: string): string | undefined => {
+    if (seen.has(id)) return
+    seen.add(id)
+    for (const key of folderTiles(groups, books, orders, id)) {
+      const found = key.startsWith('book:') ? key.slice(5) : firstBook(key.slice(6))
+      if (found) return found
+    }
+  }
+  const layers = folderTiles(groups, books, orders, group.id).slice(0, 3).map((key): PileLayer => {
+    if (key.startsWith('book:')) return { bookId: key.slice(5), bundle: false }
+    const bookId = firstBook(key.slice(6))
+    return bookId ? { bookId, bundle: true } : { bundle: true }
+  })
+  if (!layers.length) return []
+  while (layers.length < 3) layers.push({ bundle: false })
+  return layers
+}

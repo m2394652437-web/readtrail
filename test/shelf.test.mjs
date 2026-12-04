@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { groupPath, insideGroup, nameTaken, addGroup, renameGroup, moveGroup, removeGroup, moveBooks, orderTiles, shelfDrop } from '../src/shelf.ts'
+import { groupPath, insideGroup, nameTaken, addGroup, renameGroup, moveGroup, removeGroup, moveBooks, orderTiles, shelfDrop, folderPile } from '../src/shelf.ts'
 
 const g = (id, parentId, name = id) => ({ id, name, parentId })
 // a > b > c, plus d at the root
@@ -124,4 +124,40 @@ test('shelfDrop: over a book the tile takes its place, wherever the pointer is',
     assert.equal(shelfDrop(2, at(3), 300 + x), 'after')
     assert.equal(shelfDrop(2, at(4), 400 + x), 'after')
   }
+})
+
+const book = (id, groupId) => ({ id, name: id, groupId })
+
+test('folderPile follows the grid order, folders first, saved order wins', () => {
+  const shelf = [g('top'), g('sub', 'top')]
+  const books = [book('1', 'top'), book('2', 'top'), book('3', 'top'), book('s1', 'sub')]
+  assert.deepEqual(folderPile(shelf, books, {}, shelf[0]),
+    [{ bookId: 's1', bundle: true }, { bookId: '1', bundle: false }, { bookId: '2', bundle: false }])
+  assert.deepEqual(folderPile(shelf, books, { top: ['book:3', 'group:sub'] }, shelf[0]),
+    [{ bookId: '3', bundle: false }, { bookId: 's1', bundle: true }, { bookId: '1', bundle: false }])
+})
+
+test('folderPile pads to three layers, and is empty for an empty folder', () => {
+  const shelf = [g('top')]
+  assert.deepEqual(folderPile(shelf, [book('1', 'top')], {}, shelf[0]),
+    [{ bookId: '1', bundle: false }, { bundle: false }, { bundle: false }])
+  assert.deepEqual(folderPile(shelf, [], {}, shelf[0]), [])
+})
+
+test('folderPile finds a bundle cover deeper down, in that folder\'s order', () => {
+  const shelf = [g('top'), g('sub', 'top'), g('deep', 'sub')]
+  const books = [book('d1', 'deep'), book('d2', 'deep')]
+  assert.deepEqual(folderPile(shelf, books, { deep: ['book:d2'] }, shelf[0])[0], { bookId: 'd2', bundle: true })
+})
+
+test('folderPile bundles an empty subfolder with a blank cover', () => {
+  const shelf = [g('top'), g('sub', 'top'), g('deep', 'sub')]
+  assert.deepEqual(folderPile(shelf, [], {}, shelf[0]),
+    [{ bundle: true }, { bundle: false }, { bundle: false }])
+})
+
+test('folderPile stops at a folder loop', () => {
+  // damaged data: top and y are each other's parent
+  const shelf = [g('top', 'y'), g('y', 'top')]
+  assert.deepEqual(folderPile(shelf, [], {}, shelf[0]), [{ bundle: true }, { bundle: false }, { bundle: false }])
 })

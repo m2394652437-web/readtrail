@@ -5,7 +5,7 @@ import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
 import { addNote, editNote, lastUnderline, removeNotes, removeSessions, underlinesIn } from './notes.js'
-import { addGroup, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
+import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
@@ -261,10 +261,18 @@ async function savePdfCover(id: string, image: Blob) {
   })
 }
 
+// Folder piles repaint the same covers often, and an EPUB cover costs a whole-book read.
+// shortcut: covers stay in memory until reload, add eviction if large libraries run short of memory.
+const shelfCovers = new Map<string, Promise<Blob | null | undefined>>()
+
 async function loadShelfCover(id: string, cover: HTMLElement) {
-  const asset = id.startsWith('pdf-')
-    ? await loadPdfCover(id)
-    : epubCover((await loadBook(id))?.epub)
+  let pending = shelfCovers.get(id)
+  if (!pending) {
+    pending = id.startsWith('pdf-') ? loadPdfCover(id) : loadBook(id).then(book => epubCover(book?.epub))
+    shelfCovers.set(id, pending)
+    pending.catch(() => shelfCovers.delete(id))
+  }
+  const asset = await pending
   if (!asset || !cover.isConnected) return
   const image = document.createElement('img')
   image.alt = ''
@@ -792,9 +800,42 @@ function openShelfGroup(groupId: string, remember = true) {
   if (group) for (const item of [undefined, ...groupPath(shelfGroups, group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
   finishShelfSelectionBox()
   if (groupId !== shelfFilter) selectedShelfBooks?.clear()
+  const left = currentShelfGroup()
+  const leaving = [...shelfGrid.querySelectorAll<HTMLElement>(':scope > button > .shelf-cover, :scope > button > .shelf-folder')]
+    .map(cover => ({ cover, rect: cover.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.bottom > 0 && rect.top < innerHeight)
   shelfFilter = groupId
   showShelfGroupStatus('')
   paintLibrary()
+  if (left) closeFolderPile(left, leaving)
+}
+
+// Leaving a folder for one of its ancestors gathers its visible tiles back into its pile.
+function closeFolderPile(left: ShelfGroup, leaving: { cover: HTMLElement; rect: DOMRect }[]) {
+  if (!leaving.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const path = groupPath(shelfGroups, left)
+  const at = path.findIndex(item => item.id === shelfFilter)
+  const shown = at < 0 ? shelfFilter === allShelfGroups ? path[0] : undefined : path[at + 1]
+  const pile = shown && shelfGrid.querySelector<HTMLElement>(`:scope > button[data-group-id="${CSS.escape(shown.id)}"] > .shelf-folder`)
+  if (!pile) return
+  const to = pile.getBoundingClientRect()
+  const tilts = [...pile.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
+  // The old covers are already out of the grid; they fly in a fixed layer above it.
+  const layer = document.createElement('div')
+  layer.setAttribute('aria-hidden', 'true')
+  layer.style.cssText = 'position: fixed; inset: 0; z-index: 5; pointer-events: none'
+  document.body.append(layer)
+  const flights = leaving.map(({ cover, rect }, index) => {
+    cover.style.cssText += `; position: fixed; left: ${rect.x}px; top: ${rect.y}px; width: ${rect.width}px; height: ${rect.height}px; margin: 0; z-index: ${leaving.length - index}`
+    layer.append(cover)
+    const x = to.x + to.width / 2 - rect.x - rect.width / 2
+    const y = to.y + to.height / 2 - rect.y - rect.height / 2
+    const end = `translate(${x}px, ${y}px) scale(${to.width / rect.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
+    const delay = Math.min(leaving.length - 1 - index, 12) * 30
+    return cover.animate([{ transform: 'none' }, { transform: end, opacity: 1, offset: .85 }, { transform: end, opacity: 0 }],
+      { duration: 400, delay, easing: 'cubic-bezier(.4, 0, .6, 1)', fill: 'both' }).finished
+  })
+  void Promise.allSettled(flights).then(() => layer.remove())
 }
 
 addEventListener('popstate', event => {
@@ -942,6 +983,42 @@ function showFolderActions(event: MouseEvent, anchor: HTMLButtonElement, group: 
   showShelfTileActions(event, anchor, removeShelfFolder)
 }
 
+function shelfCover(id?: string) {
+  const cover = document.createElement('span')
+  cover.className = 'shelf-cover'
+  cover.setAttribute('aria-hidden', 'true')
+  if (id?.startsWith('pdf-')) {
+    cover.dataset.pdfId = id
+    pdfCoverObserver.observe(cover)
+  } else if (id?.startsWith('epub-')) {
+    void loadShelfCover(id, cover).catch(() => {})
+  }
+  return cover
+}
+
+// Opening a folder spreads its pile: every tile flies out from where the pile stood.
+function openFolderPile(icon: HTMLElement, group: ShelfGroup) {
+  const from = icon.getBoundingClientRect()
+  const tilts = [...icon.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
+  openShelfGroup(group.id)
+  focusCurrentShelf()
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const tiles = [...document.querySelectorAll<HTMLElement>('#books > button')]
+  tiles.forEach((tile, index) => {
+    const cover = tile.querySelector<HTMLElement>(':scope > .shelf-cover, :scope > .shelf-folder')
+    if (!cover) return
+    const to = cover.getBoundingClientRect()
+    const x = from.x + from.width / 2 - to.x - to.width / 2
+    const y = from.y + from.height / 2 - to.y - to.height / 2
+    const start = `translate(${x}px, ${y}px) scale(${from.width / to.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
+    const timing: KeyframeAnimationOptions = { duration: 450, delay: Math.min(index, 12) * 30, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' }
+    // The first tile starts on top, as it lay in the pile.
+    const zIndex = String(tiles.length - index)
+    cover.animate([{ transform: start, zIndex }, { transform: 'none', zIndex }], timing)
+    tile.querySelector(':scope > .shelf-title')?.animate([{ opacity: 0 }, { opacity: 1 }], timing)
+  })
+}
+
 function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const button = document.createElement('button')
   button.type = 'button'
@@ -949,15 +1026,30 @@ function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
   const icon = document.createElement('span')
   icon.className = 'shelf-folder'
   icon.setAttribute('aria-hidden', 'true')
+  const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
+  if (!pile.length) icon.classList.add('shelf-empty')
+  // The first child is the bottom layer, so later layers paint on top.
+  // Each folder leans its own way, the same on every repaint.
+  let seed = 2166136261
+  for (const char of group.id) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619)
+  const tilts = [-4 - (seed >>> 8) % 6, 3 + (seed >>> 16) % 6, (seed >>> 24) % 5 - 2]
+  for (const [index, layer] of pile.reverse().entries()) {
+    const cover = shelfCover(layer.bookId)
+    cover.style.setProperty('--tilt', tilts[index] + 'deg')
+    if (layer.bundle) {
+      const tape = document.createElement('span')
+      tape.className = 'shelf-tape'
+      cover.classList.add('shelf-bundle')
+      cover.append(tape)
+    }
+    icon.append(cover)
+  }
   const title = document.createElement('span')
   title.className = 'shelf-title'
   title.textContent = group.name
   button.append(icon, title)
   button.setAttribute('aria-label', '打开文件夹「' + group.name + '」')
-  button.onclick = () => {
-    openShelfGroup(group.id)
-    focusCurrentShelf()
-  }
+  button.onclick = () => openFolderPile(icon, group)
   button.oncontextmenu = event => {
     // A long press on a folder tile drags it; touch reaches this menu from the tree instead.
     if (event instanceof PointerEvent && event.pointerType === 'touch') event.preventDefault()
@@ -997,15 +1089,7 @@ function paintLibrary() {
     button.setAttribute('aria-keyshortcuts', 'Alt+ArrowLeft Alt+ArrowRight Shift+F10')
     button.onkeydown = event => moveShelfTileByKey(button, event)
     const displayName = bookDisplayName(info.name)
-    const cover = document.createElement('span')
-    cover.className = 'shelf-cover'
-    cover.setAttribute('aria-hidden', 'true')
-    if (info.id.startsWith('pdf-')) {
-      cover.dataset.pdfId = info.id
-      pdfCoverObserver.observe(cover)
-    } else if (info.id.startsWith('epub-')) {
-      void loadShelfCover(info.id, cover).catch(() => {})
-    }
+    const cover = shelfCover(info.id)
     const title = document.createElement('span')
     title.className = 'shelf-title'
     title.textContent = displayName
