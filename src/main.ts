@@ -1,5 +1,6 @@
+import { readerPlatform } from './reader-platform.js'
 import { ReadingBlocks } from './reading-blocks.js'
-import { PdfView } from './pdf.js'
+import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
@@ -10,6 +11,8 @@ type EpubMarker = { offset: number; chapter: number; order: number } &
 type EpubBlock = { markers: EpubMarker[]; spans: Epub['spans'] }
 type EpubAsset = { url: string; width: number; height: number }
 
+type StoredBook = Book & { pdfCover?: Blob }
+
 const origin: Position = { block: 0, offset: 0 }
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const content = element('content')
@@ -19,6 +22,7 @@ let pdfView: PdfView | undefined
 const selectionActions = element('selection-actions')
 const freeNoteAction = element<HTMLButtonElement>('selection-free-note')
 const noteEditor = element<HTMLFormElement>('note-editor')
+const noteEditorActions = noteEditor.querySelector<HTMLElement>('.note-editor-actions')!
 const noteEditorText = element<HTMLTextAreaElement>('note-editor-text')
 const noteEditorDelete = element<HTMLButtonElement>('note-editor-delete')
 const marginNotes = element('margin-notes')
@@ -32,24 +36,61 @@ const epubNavigation = element<HTMLDetailsElement>('epub-navigation')
 const previousChapter = element<HTMLButtonElement>('previous-chapter')
 const nextChapter = element<HTMLButtonElement>('next-chapter')
 const settingsPanel = element<HTMLDetailsElement>('settings')
+const searchPanel = element<HTMLDetailsElement>('document-search')
 const lineSpacing = element<HTMLSelectElement>('line-spacing')
 const theme = element<HTMLSelectElement>('theme')
 const readingWidth = element<HTMLSelectElement>('reading-width')
 const readingFont = element<HTMLSelectElement>('reading-font')
 const underlineColor = element<HTMLInputElement>('underline-color')
 const notebookPanel = element<HTMLDetailsElement>('notebook')
-const historyPanel = element<HTMLDetailsElement>('reading-history')
 const history = element('history')
+const historyView = element('history-view')
+const historyCalendar = element('history-calendar')
+const historyYear = element<HTMLSelectElement>('history-year')
+const historyMonth = element<HTMLSelectElement>('history-month')
+let selectedHistoryDay: string | undefined
 const historySelect = element<HTMLButtonElement>('history-select')
 const historyDelete = element<HTMLButtonElement>('history-delete')
 const historyCancel = element<HTMLButtonElement>('history-cancel')
 const results = element('results')
 const status = element('status')
-const onComputer = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
+const onComputer = !readerPlatform.android && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const bookActions = element('book-actions')
+const removeShelfFolder = element<HTMLButtonElement>('remove-shelf-folder')
 const removeBookButton = element<HTMLButtonElement>('remove-book')
-const storagePrefix = 'readtrail.v1.'
+const bookGroupSelect = element<HTMLSelectElement>('book-group')
+const moveShelfBook = element<HTMLButtonElement>('move-shelf-book')
+const ungroupShelfBook = element<HTMLButtonElement>('ungroup-shelf-book')
+const moveShelfDialog = element<HTMLDialogElement>('move-shelf-dialog')
+const moveShelfForm = element<HTMLFormElement>('move-shelf-form')
+const moveShelfList = element('move-shelf-list')
+const moveShelfStatus = element('move-shelf-status')
+const confirmShelfMove = element<HTMLButtonElement>('confirm-shelf-move')
+const shelfTree = element('shelf-tree')
+const shelfTreeToggle = element<HTMLButtonElement>('shelf-tree-toggle')
+const shelfMoreMenu = element('shelf-more-menu')
+const moveShelfFolder = element<HTMLButtonElement>('move-shelf-folder')
+const renameShelfFolder = element<HTMLButtonElement>('rename-shelf-folder')
+const folderMoveDialog = element<HTMLDialogElement>('folder-move-dialog')
+const folderMoveForm = element<HTMLFormElement>('folder-move-form')
+const folderMoveTarget = element<HTMLSelectElement>('folder-move-target')
+const folderMoveStatus = element('folder-move-status')
+const createShelfGroup = element<HTMLButtonElement>('create-shelf-group')
+const shelfGroupStatus = element('shelf-group-status')
+const selectShelfBooks = element<HTMLButtonElement>('select-shelf-books')
+const finishShelfSelection = element<HTMLButtonElement>('finish-shelf-selection')
+const shelfSelection = element('shelf-selection')
+const shelfGrid = element('books')
+const localShelf = element('local-library-sidebar')
+const selectAllShelfBooks = element<HTMLButtonElement>('select-all-shelf-books')
+const shelfSelectionCount = element('shelf-selection-count')
+const moveSelectedShelfBooks = element<HTMLButtonElement>('move-selected-shelf-books')
+const deleteSelectedShelfBooks = element<HTMLButtonElement>('delete-selected-shelf-books')
+const moveShelfChoices = element('move-shelf-choices')
+const moveShelfSelectionCount = element('move-shelf-selection-count')
+const allShelfGroups = '*'
+const ungroupedShelf = ''
 const engine = new Worker('/document.js', { type: 'module' })
 let sequence = 0
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
@@ -73,24 +114,48 @@ function processDocument<T>(request: object): Promise<T> {
   })
 }
 
-const database = new Promise<IDBDatabase>((resolve, reject) => {
+const database = !readerPlatform.android && new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open('readtrail', 1)
   request.onupgradeneeded = () => request.result.createObjectStore('books', { keyPath: 'id' })
   request.onsuccess = () => resolve(request.result)
   request.onerror = () => reject(request.error)
 })
 
-async function loadBook(id: string): Promise<Book | undefined> {
+function bookFileName(name: string) {
+  return name.slice(name.lastIndexOf('/') + 1) || name
+}
+
+function bookDisplayName(name: string) {
+  return name.trimEnd().replace(/\.(?:txt|md|markdown|epub|pdf)$/i, '') || name
+}
+
+async function loadBook(id: string) {
+  return readerPlatform.loadBook(id, () => loadBrowserBook(id))
+}
+
+async function loadBrowserBook(id: string): Promise<Book | undefined> {
+  const stored = await loadStoredBook(id)
+  if (!stored) return
+  const { pdfCover, ...book } = stored
+  return book
+}
+
+async function loadStoredBook(id: string): Promise<StoredBook | undefined> {
   const db = await database
+  if (!db) return
   return new Promise((resolve, reject) => {
     const request = db.transaction('books').objectStore('books').get(id)
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      const stored = request.result as StoredBook | undefined
+      resolve(stored && { ...stored, name: bookFileName(stored.name) })
+    }
     request.onerror = () => reject(request.error)
   })
 }
 
 async function storeBook(book: Book) {
   const db = await database
+  if (!db) throw new Error('手机书架由 Android 管理。')
   return new Promise<void>((resolve, reject) => {
     const transaction = db.transaction('books', 'readwrite')
     transaction.oncomplete = () => resolve()
@@ -100,25 +165,27 @@ async function storeBook(book: Book) {
 }
 
 function readLocal<T>(key: string, fallback: T): T {
-  try {
-    const value = localStorage.getItem(storagePrefix + key)
-    return value === null ? fallback : JSON.parse(value)
-  } catch {
-    return fallback
-  }
+  return readerPlatform.read(key, fallback)
 }
 
 function saveLocal(key: string, value: unknown) {
   try {
-    localStorage.setItem(storagePrefix + key, JSON.stringify(value))
-    return true
-  } catch {
-    status.textContent = '浏览器无法保存阅读数据。请导出当前记录留存。'
-    return false
-  }
+    if (readerPlatform.write(key, value)) return true
+  } catch {}
+  status.textContent = '无法保存阅读数据。'
+  return false
 }
 
-let library = readLocal<BookInfo[]>('library', [])
+type ShelfBook = BookInfo & { groupId?: string }
+type ShelfGroup = { id: string; name: string; parentId?: string }
+
+let library = readLocal<ShelfBook[]>('library', []).map(info => ({ ...info, name: bookFileName(info.name) }))
+let shelfGroups = readLocal<ShelfGroup[]>('shelfGroups', [])
+let shelfRootOrder = readLocal<string[]>('shelfRootOrder', [])
+let shelfFolderOrders = readLocal<Record<string, string[]>>('shelfFolderOrders', {})
+let shelfFilter = allShelfGroups
+let selectedShelfBooks: Set<string> | undefined
+let shelfMoveSelection: ReadonlySet<string> | undefined
 let book: Book | undefined
 let record: Record
 let session: Session | undefined
@@ -151,19 +218,57 @@ let chapterBlocks: number[] = []
 let tocButtons: HTMLButtonElement[] = []
 let activeChapter = -1
 
+const pendingPdfCovers = new Map<string, Promise<Blob | null>>()
+let pdfCoverQueue: Promise<unknown> = Promise.resolve()
+const pdfCoverObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const cover = entry.target as HTMLElement
+    if (!entry.isIntersecting || !cover.isConnected) continue
+    pdfCoverObserver.unobserve(cover)
+    void loadShelfCover(cover.dataset.pdfId!, cover).catch(() => {})
+  }
+})
+
+async function loadPdfCover(id: string): Promise<Blob | null> {
+  const pending = pendingPdfCovers.get(id)
+  if (pending) return pending
+  const task = pdfCoverQueue.then(async () => {
+    const stored = await loadStoredBook(id)
+    if (!stored?.pdf) return null
+    if (stored.pdfCover) return stored.pdfCover
+    const image = await renderPdfCover(stored.pdf)
+    if (image) await savePdfCover(id, image).catch(() => {})
+    return image
+  }).catch(() => null).finally(() => pendingPdfCovers.delete(id))
+  pendingPdfCovers.set(id, task)
+  pdfCoverQueue = task
+  return task
+}
+
+async function savePdfCover(id: string, image: Blob) {
+  const db = await database
+  if (!db) return
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction('books', 'readwrite')
+    transaction.oncomplete = () => resolve()
+    transaction.onabort = () => reject(transaction.error)
+    const books = transaction.objectStore('books')
+    const request = books.get(id)
+    request.onsuccess = () => {
+      const latest = request.result as StoredBook | undefined
+      if (latest?.pdf && !latest.pdfCover) books.put({ ...latest, pdfCover: image })
+    }
+  })
+}
+
 async function loadShelfCover(id: string, cover: HTMLElement) {
-  const epub = (await loadBook(id))?.epub
-  if (!epub || !cover.isConnected) return
-  // Older imports already stored cover images alongside the other EPUB assets.
-  const coverChapter = epub.landmarks?.find(entry => /^(封面|cover)$/i.test(entry.title.trim()))?.target.chapter ??
-    epub.chapters.findIndex(chapter => /^(封面|cover)$/i.test(chapter.title.trim()))
-  const key = epub.coverKey ?? (epub.images.find(image => image.chapter === coverChapter || /(?:^| · )封面$|^cover$/i.test(image.alt.trim())) ??
-    epub.images.find(image => /(?:^|\/)cover\.[^/]+$/i.test(image.key)))?.key
-  const asset = epub.assets.find(([assetKey]) => assetKey === key)
-  if (!asset) return
+  const asset = id.startsWith('pdf-')
+    ? await loadPdfCover(id)
+    : epubCover((await loadBook(id))?.epub)
+  if (!asset || !cover.isConnected) return
   const image = document.createElement('img')
   image.alt = ''
-  const url = URL.createObjectURL(asset[1])
+  const url = URL.createObjectURL(asset)
   image.src = url
   try {
     await image.decode()
@@ -171,6 +276,16 @@ async function loadShelfCover(id: string, cover: HTMLElement) {
   } finally {
     URL.revokeObjectURL(url)
   }
+}
+
+function epubCover(epub?: Epub) {
+  if (!epub) return
+  // Older imports already stored cover images alongside the other EPUB assets.
+  const coverChapter = epub.landmarks?.find(entry => /^(封面|cover)$/i.test(entry.title.trim()))?.target.chapter ??
+    epub.chapters.findIndex(chapter => /^(封面|cover)$/i.test(chapter.title.trim()))
+  const key = epub.coverKey ?? (epub.images.find(image => image.chapter === coverChapter || /(?:^| · )封面$|^cover$/i.test(image.alt.trim())) ??
+    epub.images.find(image => /(?:^|\/)cover\.[^/]+$/i.test(image.key)))?.key
+  return epub.assets.find(([assetKey]) => assetKey === key)?.[1]
 }
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
@@ -190,15 +305,35 @@ function slideBooks(change: () => void, skip?: Element) {
   })
 }
 
-function saveShelfOrder() {
-  const ids = Array.from(element('books').children, button => (button as HTMLElement).dataset.id)
-  if (ids.every((id, index) => id === library[index]?.id)) return
-  const updated = ids.map(id => library.find(info => info.id === id)!)
-  if (saveLocal('library', updated)) library = updated
-  else paintLibrary()
+function shelfTileKey(tile: HTMLElement) {
+  return tile.dataset.groupId ? 'group:' + tile.dataset.groupId : 'book:' + tile.dataset.id
+}
+
+function orderShelfTiles(keys: string[], order = shelfRootOrder) {
+  const remaining = new Set(keys)
+  const ordered = order.filter(key => remaining.delete(key))
+  return [...ordered, ...remaining]
+}
+
+function saveShelfTileOrder() {
+  const group = currentShelfGroup()
+  const tiles = shelfGrid.querySelectorAll<HTMLButtonElement>(':scope > button')
+  const order = Array.from(tiles, shelfTileKey)
+  const previous = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
+  if (order.length === previous.length && order.every((key, index) => key === previous[index])) return
+  const folderOrders = group && { ...shelfFolderOrders, [group.id]: order }
+  if (folderOrders ? saveLocal('shelfFolderOrders', folderOrders) : saveLocal('shelfRootOrder', order)) {
+    if (folderOrders) shelfFolderOrders = folderOrders
+    else shelfRootOrder = order
+    paintShelfGroups()
+  } else {
+    paintLibrary()
+    showShelfGroupStatus(status.textContent ?? '')
+  }
 }
 
 function enableShelfDrag(button: HTMLButtonElement) {
+  const folderTile = !!button.dataset.groupId
   let moved = false
   const open = button.onclick
   button.onclick = event => {
@@ -209,87 +344,742 @@ function enableShelfDrag(button: HTMLButtonElement) {
   button.ondragstart = event => event.preventDefault()
   button.addEventListener('pointerdown', event => {
     if (!event.isPrimary || event.button !== 0 || fileInput.disabled) return
+    const touchBody = event.pointerType === 'touch' && !(event.target as Element).closest('.shelf-drag-handle')
+    if (touchBody && !folderTile) return
     const listeners = new AbortController()
     const options = { signal: listeners.signal }
     const start = button.getBoundingClientRect()
     const grab = { x: event.clientX - start.left, y: event.clientY - start.top }
     moved = false
 
-    function follow(pointer: PointerEvent) {
-      const target = document.elementsFromPoint(pointer.clientX, pointer.clientY)
-        .map(hit => hit.closest('#books > button')).find(hit => hit && hit !== button)
-      // A book still sliding away would bounce straight back under the pointer.
-      if (target && !target.getAnimations().length) {
-        const books = Array.from(element('books').children)
-        slideBooks(() => books.indexOf(button) < books.indexOf(target) ? target.after(button) : target.before(button), button)
+    let highlighted: HTMLButtonElement | undefined
+
+    function highlight(tile?: HTMLButtonElement) {
+      if (highlighted === tile) return
+      highlighted?.classList.remove('drop-target')
+      highlighted = tile
+      tile?.classList.add('drop-target')
+    }
+
+    function shelfTarget(pointer: { clientX: number; clientY: number }) {
+      return document.elementsFromPoint(pointer.clientX, pointer.clientY)
+        .map(hit => hit.closest<HTMLButtonElement>('#books > button'))
+        .find(tile => tile && tile !== button) ?? undefined
+    }
+
+    function dropFolder(target: HTMLButtonElement | undefined, clientX: number) {
+      if (!target?.dataset.groupId) return undefined
+      // Only the folder's middle takes the drop; its edges place the tile beside it.
+      const { left, width } = target.getBoundingClientRect()
+      const fraction = (clientX - left) / width
+      return fraction >= .25 && fraction <= .75 ? target : undefined
+    }
+
+    function insertAfter(target: HTMLButtonElement, clientX: number) {
+      if (!target.dataset.groupId) {
+        return !!(button.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING)
+      }
+      const { left, width } = target.getBoundingClientRect()
+      return clientX >= left + width / 2
+    }
+
+    function follow(pointer: { clientX: number; clientY: number }) {
+      const target = shelfTarget(pointer)
+      const folder = dropFolder(target, pointer.clientX)
+      highlight(folder)
+      // A tile still sliding away would bounce straight back under the pointer.
+      if (!folder && target && !target.getAnimations().length) {
+        // Beside a folder target, its own slot stays put, so the pointer can go on to its center.
+        const after = insertAfter(target, pointer.clientX)
+        if ((after ? target.nextElementSibling : target.previousElementSibling) !== button) {
+          slideBooks(() => after ? target.after(button) : target.before(button), button)
+        }
       }
       button.style.translate = ''
       const slot = button.getBoundingClientRect()
       button.style.translate = `${pointer.clientX - grab.x - slot.left}px ${pointer.clientY - grab.y - slot.top}px`
     }
 
-    function finish() {
+    function finish(pointer?: { clientX: number; clientY: number }) {
       listeners.abort()
+      highlight()
       if (!moved) return
+      const target = pointer && shelfTarget(pointer)
+      const folder = pointer && dropFolder(target, pointer.clientX)
       const from = button.style.translate
       button.style.translate = ''
       button.classList.remove('lifted')
+      if (!button.isConnected) return
+      if (!pointer || fileInput.disabled) {
+        paintLibrary()
+        return
+      }
+      const groupId = folder?.dataset.groupId
+      if (groupId && folderTile) {
+        const group = shelfGroups.find(item => item.id === button.dataset.groupId)
+        if (group) showShelfGroupStatus(moveFolderTo(group, groupId))
+        return
+      }
+      if (groupId) {
+        const saved = moveShelfDocuments(new Set([button.dataset.id!]), groupId)
+        paintLibrary()
+        showShelfGroupStatus(saved ? '已移动 1 份文档。' : status.textContent ?? '')
+        return
+      }
       if (!reducedMotion.matches) {
         button.animate([{ translate: from }, { translate: '0 0' }], { duration: 260, easing: 'cubic-bezier(.2, .8, .2, 1)' })
       }
-      saveShelfOrder()
+      saveShelfTileOrder()
+    }
+
+    function lift() {
+      moved = true
+      // A running settle animation would override the translate set below.
+      for (const animation of button.getAnimations()) animation.cancel()
+      button.classList.add('lifted')
+    }
+
+    if (touchBody) {
+      const hold = window.setTimeout(() => {
+        if (button.isConnected && !fileInput.disabled) lift()
+      }, 350)
+      listeners.signal.addEventListener('abort', () => window.clearTimeout(hold))
+      window.addEventListener('touchmove', move => {
+        const touch = move.touches[0]
+        if (move.touches.length !== 1 || !button.isConnected || fileInput.disabled) {
+          finish()
+          return
+        }
+        if (!moved) {
+          if (Math.hypot(touch.clientX - event.clientX, touch.clientY - event.clientY) >= 5) finish()
+          return
+        }
+        // Leave a swipe before the hold to the browser. After the hold, keep the finger on the tile.
+        if (move.cancelable) move.preventDefault()
+        follow(touch)
+      }, { ...options, passive: false })
+      window.addEventListener('touchend', end => {
+        if (!end.touches.length) {
+          if (moved && end.cancelable) end.preventDefault()
+          finish(end.changedTouches[0])
+        }
+      }, { ...options, passive: false })
+      window.addEventListener('touchcancel', () => finish(), options)
+      window.addEventListener('touchstart', start => {
+        if (start.touches.length > 1) finish()
+      }, options)
+      button.addEventListener('contextmenu', menu => menu.preventDefault(), options)
+      window.addEventListener('blur', () => finish(), options)
+      return
     }
 
     window.addEventListener('pointermove', move => {
       if (move.pointerId !== event.pointerId) return
+      if (!button.isConnected) {
+        finish()
+        return
+      }
       // Touchpad clicks can be held a while, so only movement starts a drag.
       if (!moved && Math.hypot(move.clientX - event.clientX, move.clientY - event.clientY) < 5) return
-      if (!moved) {
-        moved = true
-        // A running settle animation would override the translate set below.
-        for (const animation of button.getAnimations()) animation.cancel()
-        button.classList.add('lifted')
-      }
+      if (!moved) lift()
       follow(move)
     }, options)
     window.addEventListener('pointerup', up => {
-      if (up.pointerId === event.pointerId) finish()
+      if (up.pointerId === event.pointerId) finish(up)
     }, options)
     window.addEventListener('pointercancel', cancel => {
       if (cancel.pointerId === event.pointerId) finish()
     }, options)
     // No pointer capture: moving the button in the DOM would release it mid-drag.
-    window.addEventListener('blur', finish, options)
+    window.addEventListener('blur', () => finish(), options)
   })
 }
 
-function moveBook(button: HTMLButtonElement, step: -1 | 1) {
+function moveShelfTile(button: HTMLButtonElement, step: -1 | 1) {
   const sibling = step < 0 ? button.previousElementSibling : button.nextElementSibling
-  if (!sibling || fileInput.disabled) return
+  if (!sibling?.matches('button[data-id], button[data-group-id]') || fileInput.disabled) return
   slideBooks(() => step < 0 ? sibling.before(button) : sibling.after(button))
   button.focus()
-  saveShelfOrder()
+  saveShelfTileOrder()
+}
+
+function moveShelfTileByKey(button: HTMLButtonElement, event: KeyboardEvent) {
+  if (!event.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
+  event.preventDefault()
+  moveShelfTile(button, event.key === 'ArrowLeft' ? -1 : 1)
+}
+
+function addShelfDragHandle(tile: HTMLElement) {
+  const handle = document.createElement('span')
+  handle.className = 'shelf-drag-handle'
+  handle.setAttribute('aria-hidden', 'true')
+  handle.textContent = '⠿'
+  tile.append(handle)
+}
+
+function effectiveGroup(info: ShelfBook) {
+  return shelfGroups.find(group => group.id === info.groupId)
+}
+
+function matchesShelfFilter(info: ShelfBook) {
+  const groupId = effectiveGroup(info)?.id ?? ungroupedShelf
+  return groupId === (shelfFilter === allShelfGroups ? ungroupedShelf : shelfFilter)
+}
+
+function currentShelfGroup() {
+  return shelfGroups.find(group => group.id === shelfFilter)
+}
+
+function shelfGroupPath(group: ShelfGroup) {
+  const path = [group]
+  const seen = new Set([group.id])
+  let parent = shelfGroups.find(item => item.id === group.parentId)
+  while (parent && !seen.has(parent.id)) {
+    path.unshift(parent)
+    seen.add(parent.id)
+    const parentId = parent.parentId
+    parent = shelfGroups.find(item => item.id === parentId)
+  }
+  return path
+}
+
+function shelfGroupLabel(group: ShelfGroup) {
+  return shelfGroupPath(group).map(item => item.name).join(' / ')
+}
+
+function groupOptions(exclude?: ShelfGroup) {
+  const groups = shelfGroups.filter(group => !exclude || !shelfGroupPath(group).some(item => item.id === exclude.id))
+  return [new Option('书架', ungroupedShelf),
+    ...groups.map(group => new Option(shelfGroupLabel(group), group.id))]
+}
+
+const shelfTreeOpen = new Set([allShelfGroups])
+
+function shelfTreeList(groups: (ShelfGroup | undefined)[]) {
+  const list = document.createElement('ul')
+  list.append(...groups.map(group => {
+    const id = group?.id ?? allShelfGroups
+    const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
+    const children = orderShelfTiles(shelfGroups.filter(item => item.parentId === group?.id).map(item => 'group:' + item.id), order)
+      .map(key => shelfGroups.find(item => 'group:' + item.id === key)!)
+    const open = shelfTreeOpen.has(id)
+    const item = document.createElement('li')
+    item.dataset.treeId = id
+    if (children.length) {
+      const toggle = document.createElement('button')
+      toggle.type = 'button'
+      toggle.className = 'shelf-tree-toggle'
+      toggle.textContent = open ? '▾' : '▸'
+      toggle.setAttribute('aria-expanded', String(open))
+      toggle.setAttribute('aria-label', group?.name ?? '书架')
+      toggle.onclick = () => {
+        if (open) shelfTreeOpen.delete(id)
+        else shelfTreeOpen.add(id)
+        paintShelfGroups()
+        shelfTree.querySelector<HTMLElement>(`[data-tree-id="${id}"] > .shelf-tree-toggle`)?.focus()
+      }
+      item.append(toggle)
+    }
+    const name = document.createElement('button')
+    name.type = 'button'
+    name.className = 'shelf-tree-name'
+    name.textContent = group?.name ?? '书架'
+    if (id === shelfFilter) name.setAttribute('aria-current', 'true')
+    name.onclick = () => {
+      shelfTree.hidePopover()
+      openShelfGroup(id)
+      focusCurrentShelf()
+    }
+    // Android fires contextmenu on a long press; tree names are not draggable, so it is free here.
+    if (group) name.oncontextmenu = event => showFolderActions(event, name, group)
+    item.append(name)
+    if (open && children.length) item.append(shelfTreeList(children))
+    return item
+  }))
+  return list
+}
+
+function paintShelfGroups() {
+  shelfTreeToggle.textContent = currentShelfGroup()?.name ?? '书架'
+  shelfTree.replaceChildren(shelfTreeList([undefined]))
+  // With no folders the title is just a title.
+  shelfTreeToggle.popoverTargetElement = shelfGroups.length ? shelfTree : null
+  if (!shelfGroups.length && shelfTree.matches(':popover-open')) shelfTree.hidePopover()
+}
+
+function focusCurrentShelf() {
+  const node = shelfTree.querySelector<HTMLElement>('[aria-current]')
+  node?.focus()
+  if (document.activeElement !== node) shelfTreeToggle.focus()
+}
+
+shelfTree.addEventListener('beforetoggle', event => {
+  if ((event as ToggleEvent).newState !== 'open') return
+  const bounds = shelfTreeToggle.getBoundingClientRect()
+  shelfTree.style.left = bounds.left + 'px'
+  shelfTree.style.top = bounds.bottom + 'px'
+})
+
+function paintShelfSelection() {
+  const visible = library.filter(matchesShelfFilter)
+  const count = selectedShelfBooks?.size ?? 0
+  const allSelected = visible.length > 0 && count === visible.length
+  shelfGrid.classList.toggle('shelf-grid-selectable', !!selectedShelfBooks)
+  // The bar keeps its room while idle so the books below never shift.
+  shelfSelection.style.visibility = selectedShelfBooks ? 'visible' : ''
+  selectShelfBooks.hidden = !!selectedShelfBooks
+  selectShelfBooks.disabled = fileInput.disabled || !visible.length
+  selectAllShelfBooks.textContent = allSelected ? '取消全选' : '全选当前视图'
+  selectAllShelfBooks.disabled = fileInput.disabled || !visible.length
+  shelfSelectionCount.textContent = '已选 ' + count + ' 份'
+  moveSelectedShelfBooks.disabled = fileInput.disabled || !count || !shelfGroups.length
+  deleteSelectedShelfBooks.disabled = fileInput.disabled || !count
+}
+
+function toggleShelfSelection() {
+  finishShelfSelectionBox()
+  shelfMoreMenu.hidePopover()
+  selectedShelfBooks = selectedShelfBooks ? undefined : new Set()
+  showShelfGroupStatus('')
+  paintLibrary()
+}
+selectShelfBooks.onclick = () => {
+  toggleShelfSelection()
+  finishShelfSelection.focus()
+}
+finishShelfSelection.onclick = () => {
+  toggleShelfSelection()
+  element('shelf-more').focus()
+}
+// Right-align the menu under its button; it has no size yet before it opens.
+shelfMoreMenu.addEventListener('beforetoggle', event => {
+  if ((event as ToggleEvent).newState !== 'open') return
+  const bounds = element('shelf-more').getBoundingClientRect()
+  shelfMoreMenu.style.right = innerWidth - bounds.right + 'px'
+  shelfMoreMenu.style.top = bounds.bottom + 'px'
+})
+selectAllShelfBooks.onclick = () => {
+  finishShelfSelectionBox()
+  if (!selectedShelfBooks) return
+  const visible = library.filter(matchesShelfFilter)
+  setShelfSelection(new Set(selectedShelfBooks.size === visible.length ? [] : visible.map(info => info.id)))
+}
+moveSelectedShelfBooks.onclick = () => {
+  finishShelfSelectionBox()
+  if (selectedShelfBooks?.size) openShelfMove(undefined, new Set(selectedShelfBooks))
+}
+deleteSelectedShelfBooks.onclick = () => {
+  finishShelfSelectionBox()
+  if (!selectedShelfBooks?.size) return
+  const chosen = library.filter(info => selectedShelfBooks?.has(info.id))
+  void removeShelfBooks(chosen, true).catch(showError)
+}
+
+function setShelfSelection(selected: Set<string>) {
+  selectedShelfBooks = selected
+  for (const tile of shelfGrid.querySelectorAll<HTMLButtonElement>('button[data-id]')) {
+    tile.setAttribute('aria-pressed', String(selected.has(tile.dataset.id!)))
+  }
+  paintShelfSelection()
+}
+
+const shelfSelectionBox = document.createElement('div')
+shelfSelectionBox.className = 'shelf-selection-box'
+shelfSelectionBox.setAttribute('aria-hidden', 'true')
+let shelfBoxDrag: {
+  pointerId: number
+  startX: number
+  startY: number
+  pointerX: number
+  pointerY: number
+  active: boolean
+  original?: Set<string>
+  selected?: Set<string>
+} | undefined
+
+localShelf.addEventListener('pointerdown', event => {
+  if (fileInput.disabled || shelfBoxDrag || event.pointerType !== 'mouse' || event.button !== 0
+    || (event.target !== localShelf && event.target !== shelfGrid) || !shelfGrid.querySelector('button[data-id]')) return
+  const bounds = localShelf.getBoundingClientRect()
+  shelfBoxDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX - bounds.left + localShelf.scrollLeft,
+    startY: event.clientY - bounds.top + localShelf.scrollTop,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    active: false,
+    original: selectedShelfBooks,
+  }
+  event.preventDefault()
+  localShelf.setPointerCapture(event.pointerId)
+})
+
+function updateShelfSelectionBox() {
+  const drag = shelfBoxDrag
+  if (!drag) return
+  const bounds = localShelf.getBoundingClientRect()
+  const originX = bounds.left - localShelf.scrollLeft
+  const originY = bounds.top - localShelf.scrollTop
+  const x = Math.max(0, Math.min(localShelf.scrollWidth, drag.pointerX - originX))
+  const y = Math.max(0, Math.min(localShelf.scrollHeight, drag.pointerY - originY))
+  if (!drag.active) {
+    if (Math.hypot(x - drag.startX, y - drag.startY) < 5) return
+    drag.active = true
+    localShelf.append(shelfSelectionBox)
+  }
+  const left = Math.min(x, drag.startX)
+  const top = Math.min(y, drag.startY)
+  const right = Math.max(x, drag.startX)
+  const bottom = Math.max(y, drag.startY)
+  Object.assign(shelfSelectionBox.style, {
+    left: left + 'px',
+    top: top + 'px',
+    width: (right - left) + 'px',
+    height: (bottom - top) + 'px',
+  })
+  const selected = new Set(drag.original)
+  for (const tile of shelfGrid.querySelectorAll<HTMLButtonElement>('button[data-id]')) {
+    const card = tile.getBoundingClientRect()
+    const inside = card.left < originX + right && card.right > originX + left
+      && card.top < originY + bottom && card.bottom > originY + top
+    if (inside) selected.add(tile.dataset.id!)
+    if (!drag.original) tile.classList.toggle('shelf-selection-preview', inside)
+  }
+  drag.selected = selected
+  // Keep the grid in place until the batch toolbar can open after the drag.
+  if (drag.original) setShelfSelection(selected)
+}
+
+function finishShelfSelectionBox(commit = false) {
+  const drag = shelfBoxDrag
+  if (!drag) return
+  shelfBoxDrag = undefined
+  shelfSelectionBox.remove()
+  // Pointer capture ends on release, so ending over a card cannot click it.
+  if (!drag.active) return
+  if (drag.original) {
+    if (!commit) setShelfSelection(drag.original)
+  } else if (commit && drag.selected?.size) {
+    selectedShelfBooks = drag.selected
+    paintLibrary()
+  } else {
+    for (const tile of shelfGrid.querySelectorAll('.shelf-selection-preview')) tile.classList.remove('shelf-selection-preview')
+  }
+}
+
+localShelf.addEventListener('pointermove', event => {
+  if (shelfBoxDrag?.pointerId !== event.pointerId) return
+  shelfBoxDrag.pointerX = event.clientX
+  shelfBoxDrag.pointerY = event.clientY
+  updateShelfSelectionBox()
+})
+localShelf.addEventListener('pointerup', event => {
+  if (shelfBoxDrag?.pointerId !== event.pointerId) return
+  shelfBoxDrag.pointerX = event.clientX
+  shelfBoxDrag.pointerY = event.clientY
+  updateShelfSelectionBox()
+  finishShelfSelectionBox(true)
+})
+localShelf.addEventListener('lostpointercapture', event => {
+  if (shelfBoxDrag?.pointerId === event.pointerId) finishShelfSelectionBox()
+})
+window.addEventListener('blur', () => finishShelfSelectionBox())
+window.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !shelfBoxDrag) return
+  event.preventDefault()
+  finishShelfSelectionBox()
+})
+localShelf.addEventListener('scroll', () => {
+  if (shelfBoxDrag?.active) updateShelfSelectionBox()
+})
+
+function showShelfGroupStatus(message: string) {
+  shelfGroupStatus.textContent = message
+  shelfGroupStatus.hidden = !message
+}
+
+function updateShelfGroups(groups: ShelfGroup[], filter: string) {
+  if (!saveLocal('shelfGroups', groups)) {
+    showShelfGroupStatus(status.textContent ?? '')
+    return
+  }
+  finishShelfSelectionBox()
+  shelfGroups = groups
+  if (filter !== shelfFilter) selectedShelfBooks?.clear()
+  shelfFilter = filter
+  showShelfGroupStatus('')
+  paintLibrary()
+  focusCurrentShelf()
+  return true
+}
+
+function promptShelfGroupName(parentId: string | undefined, group?: ShelfGroup) {
+  const name = window.prompt(group ? '输入新的文件夹名称' : '输入文件夹名称', group?.name ?? '')?.trim()
+  if (name === undefined) return
+  if (!name || shelfGroups.some(item => item.id !== group?.id && item.parentId === parentId && item.name === name)) {
+    showShelfGroupStatus(name ? '已存在同名文件夹。' : '请输入文件夹名称。')
+    return
+  }
+  return name
+}
+
+function openShelfGroup(groupId: string, remember = true) {
+  // Browser history gives Alt+Left/Right, mouse side buttons and the Android back gesture for free.
+  if (remember && groupId !== shelfFilter) window.history.pushState({ shelfGroup: groupId }, '')
+  const group = shelfGroups.find(item => item.id === groupId)
+  if (group) for (const item of [undefined, ...shelfGroupPath(group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
+  finishShelfSelectionBox()
+  if (groupId !== shelfFilter) selectedShelfBooks?.clear()
+  shelfFilter = groupId
+  showShelfGroupStatus('')
+  paintLibrary()
+}
+
+addEventListener('popstate', event => {
+  const groupId: unknown = event.state?.shelfGroup
+  // A folder deleted since this entry was pushed falls back to the root.
+  const known = shelfGroups.some(group => group.id === groupId)
+  openShelfGroup(known ? groupId as string : allShelfGroups, false)
+})
+createShelfGroup.onclick = () => {
+  const parentId = currentShelfGroup()?.id
+  const name = promptShelfGroupName(parentId)
+  if (!name) return
+  const id = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  updateShelfGroups([...shelfGroups, { id, name, parentId }], parentId ?? allShelfGroups)
+}
+function renameShelfGroup(group: ShelfGroup) {
+  if (fileInput.disabled) return
+  const name = promptShelfGroupName(group.parentId, group)
+  if (name && name !== group.name) {
+    updateShelfGroups(shelfGroups.map(item => item.id === group.id ? { ...item, name } : item), shelfFilter)
+  }
+}
+function removeShelfGroup(group: ShelfGroup) {
+  if (fileInput.disabled || !window.confirm('删除文件夹「' + group.name + '」？其中的文档和子文件夹将移到上一级。')) return
+  const directBooks = new Set(library.filter(info => info.groupId === group.id).map(info => info.id))
+  const previous = library
+  const siblingNames = new Set(shelfGroups.filter(item => item.parentId === group.parentId && item.id !== group.id).map(item => item.name))
+  const groups = shelfGroups.filter(item => item.id !== group.id).map(item => {
+    if (item.parentId !== group.id) return item
+    let name = item.name
+    for (let suffix = 2; siblingNames.has(name); suffix++) name = item.name + ' (' + suffix + ')'
+    siblingNames.add(name)
+    return { ...item, name, parentId: group.parentId }
+  })
+  if (group.parentId && directBooks.size && !moveShelfDocuments(directBooks, group.parentId)) {
+    showShelfGroupStatus(status.textContent ?? '')
+    return
+  }
+  if (!updateShelfGroups(groups, group.parentId ?? allShelfGroups) && library !== previous) {
+    if (saveLocal('library', previous)) library = previous
+    else paintLibrary()
+  }
+}
+
+function moveFolderTo(group: ShelfGroup, parentId?: string) {
+  const parent = shelfGroups.find(item => item.id === parentId)
+  if (parentId && (!parent || shelfGroupPath(parent).some(item => item.id === group.id))) {
+    return '无法移到该文件夹。'
+  }
+  if (parentId === group.parentId) return ''
+  if (shelfGroups.some(item => item.parentId === parentId && item.name === group.name)) {
+    return '目标文件夹已有同名文件夹。'
+  }
+  const groups = shelfGroups.map(item => item.id === group.id ? { ...item, parentId } : item)
+  return updateShelfGroups(groups, shelfFilter) ? '' : status.textContent ?? ''
+}
+
+function openFolderMove(group: ShelfGroup) {
+  folderMoveTarget.replaceChildren(...groupOptions(group))
+  folderMoveTarget.value = group.parentId ?? ungroupedShelf
+  folderMoveStatus.hidden = true
+  folderMoveForm.onsubmit = event => {
+    event.preventDefault()
+    if (fileInput.disabled) return
+    const message = moveFolderTo(group, folderMoveTarget.value || undefined)
+    if (message) {
+      folderMoveStatus.textContent = message
+      folderMoveStatus.hidden = false
+    } else {
+      folderMoveDialog.close()
+      focusCurrentShelf()
+    }
+  }
+  folderMoveDialog.showModal()
+}
+element('cancel-folder-move').onclick = () => folderMoveDialog.close()
+
+function openShelfMove(bookToMove?: ShelfBook, selected?: ReadonlySet<string>) {
+  shelfMoveSelection = selected
+  moveShelfChoices.hidden = !!selected
+  moveShelfSelectionCount.hidden = !selected
+  moveShelfSelectionCount.textContent = selected ? '已选 ' + selected.size + ' 份文档' : ''
+  bookGroupSelect.replaceChildren(...groupOptions())
+  bookGroupSelect.value = bookToMove
+    ? effectiveGroup(bookToMove)?.id ?? ungroupedShelf
+    : shelfFilter === allShelfGroups ? ungroupedShelf : shelfFilter
+  moveShelfList.replaceChildren(...(selected ? [] : library).map(info => {
+    const label = document.createElement('label')
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.value = info.id
+    box.checked = info.id === bookToMove?.id
+    const currentGroup = effectiveGroup(info)
+    const name = bookDisplayName(info.name)
+    label.append(box, currentGroup ? name + '（' + shelfGroupLabel(currentGroup) + '）' : name)
+    return label
+  }))
+  confirmShelfMove.disabled = !bookToMove && !selected?.size
+  moveShelfStatus.hidden = true
+  moveShelfDialog.showModal()
+}
+
+moveShelfList.onchange = () => {
+  confirmShelfMove.disabled = !moveShelfList.querySelector('input:checked')
+}
+element('cancel-shelf-move').onclick = () => moveShelfDialog.close()
+function moveShelfDocuments(selected: ReadonlySet<string>, groupId?: string) {
+  const updated = library.map(info => selected.has(info.id) ? { ...info, groupId } : info)
+  if (!saveLocal('library', updated)) return false
+  library = updated
+  return true
+}
+
+moveShelfForm.onsubmit = event => {
+  event.preventDefault()
+  const selected = shelfMoveSelection ?? new Set(Array.from(moveShelfList.querySelectorAll<HTMLInputElement>('input:checked'), box => box.value))
+  const groupId = bookGroupSelect.value || undefined
+  if (fileInput.disabled || !selected.size || (groupId && !shelfGroups.some(group => group.id === groupId))) return
+  if (!moveShelfDocuments(selected, groupId)) {
+    moveShelfStatus.textContent = status.textContent
+    moveShelfStatus.hidden = false
+    return
+  }
+  if (shelfMoveSelection) selectedShelfBooks?.clear()
+  moveShelfDialog.close()
+  paintLibrary()
+  showShelfGroupStatus('已移动 ' + selected.size + ' 份文档。')
+  if (shelfMoveSelection) finishShelfSelection.focus()
+  else focusCurrentShelf()
+}
+
+function showShelfTileActions(event: MouseEvent, tile: HTMLButtonElement, action: HTMLButtonElement) {
+  bookActions.showPopover()
+  const bounds = tile.getBoundingClientRect()
+  const fromPointer = event.clientX !== 0 || event.clientY !== 0
+  const x = fromPointer ? event.clientX : bounds.left
+  const y = fromPointer ? event.clientY : bounds.bottom
+  bookActions.style.left = Math.max(0, Math.min(x, innerWidth - bookActions.offsetWidth)) + 'px'
+  bookActions.style.top = Math.max(0, Math.min(y, innerHeight - bookActions.offsetHeight)) + 'px'
+  action.focus({ preventScroll: true })
+}
+
+function showFolderActions(event: MouseEvent, anchor: HTMLButtonElement, group: ShelfGroup) {
+  event.preventDefault()
+  if (fileInput.disabled) return
+  finishShelfSelectionBox()
+  moveShelfBook.hidden = ungroupShelfBook.hidden = removeBookButton.hidden = true
+  renameShelfFolder.hidden = moveShelfFolder.hidden = removeShelfFolder.hidden = false
+  const act = (action: (group: ShelfGroup) => void) => () => {
+    bookActions.hidePopover()
+    anchor.focus({ preventScroll: true })
+    action(group)
+  }
+  renameShelfFolder.onclick = act(renameShelfGroup)
+  moveShelfFolder.onclick = act(openFolderMove)
+  removeShelfFolder.onclick = act(removeShelfGroup)
+  showShelfTileActions(event, anchor, removeShelfFolder)
+}
+
+function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.dataset.groupId = group.id
+  const icon = document.createElement('span')
+  icon.className = 'shelf-folder'
+  icon.setAttribute('aria-hidden', 'true')
+  const title = document.createElement('span')
+  title.className = 'shelf-title'
+  title.textContent = group.name
+  button.append(icon, title)
+  button.setAttribute('aria-label', '打开文件夹「' + group.name + '」')
+  button.onclick = () => {
+    openShelfGroup(group.id)
+    focusCurrentShelf()
+  }
+  button.oncontextmenu = event => {
+    // A long press on a folder tile drags it; touch reaches this menu from the tree instead.
+    if (event instanceof PointerEvent && event.pointerType === 'touch') event.preventDefault()
+    else showFolderActions(event, button, group)
+  }
+  button.setAttribute('aria-keyshortcuts', sortable ? 'Alt+ArrowLeft Alt+ArrowRight Shift+F10' : 'Shift+F10')
+  button.onkeydown = event => moveShelfTileByKey(button, event)
+  if (sortable) {
+    addShelfDragHandle(icon)
+    enableShelfDrag(button)
+  }
+  return button
 }
 
 function paintLibrary() {
-  element('books').replaceChildren(...library.map(info => {
-    const button = document.createElement('button')
-    button.dataset.id = info.id
-    button.setAttribute('aria-keyshortcuts', 'Alt+ArrowLeft Alt+ArrowRight')
-    button.onkeydown = event => {
-      if (!event.altKey || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return
-      event.preventDefault()
-      moveBook(button, event.key === 'ArrowLeft' ? -1 : 1)
+  pdfCoverObserver.disconnect()
+  finishShelfSelectionBox()
+  bookActions.hidePopover()
+  paintShelfGroups()
+  const visible = library.filter(matchesShelfFilter)
+  if (selectedShelfBooks) {
+    const visibleIds = new Set(visible.map(info => info.id))
+    for (const id of selectedShelfBooks) {
+      if (!visibleIds.has(id)) selectedShelfBooks.delete(id)
     }
-    const displayName = info.name.trimEnd().replace(/\.(?:txt|md|markdown|epub|pdf)$/i, '') || info.name
+  }
+  paintShelfSelection()
+  const group = currentShelfGroup()
+  const childGroups = shelfGroups.filter(item => item.parentId === group?.id)
+  element('shelf-group-empty').hidden = visible.length + childGroups.length > 0 || shelfFilter === allShelfGroups
+  const sortable = childGroups.length + visible.length > 1
+  const folders = childGroups.map(item => shelfFolderButton(item, sortable))
+  const books = visible.map(info => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.id = info.id
+    button.setAttribute('aria-keyshortcuts', 'Alt+ArrowLeft Alt+ArrowRight Shift+F10')
+    button.onkeydown = event => moveShelfTileByKey(button, event)
+    const displayName = bookDisplayName(info.name)
     const cover = document.createElement('span')
     cover.className = 'shelf-cover'
     cover.setAttribute('aria-hidden', 'true')
-    if (info.id.startsWith('epub-')) void loadShelfCover(info.id, cover).catch(() => {})
+    if (info.id.startsWith('pdf-')) {
+      cover.dataset.pdfId = info.id
+      pdfCoverObserver.observe(cover)
+    } else if (info.id.startsWith('epub-')) {
+      void loadShelfCover(info.id, cover).catch(() => {})
+    }
     const title = document.createElement('span')
     title.className = 'shelf-title'
     title.textContent = displayName
     button.append(cover, title)
+    if (selectedShelfBooks) {
+      const mark = document.createElement('span')
+      mark.className = 'shelf-selection-mark'
+      mark.setAttribute('aria-hidden', 'true')
+      mark.textContent = '✓'
+      cover.append(mark)
+      button.removeAttribute('aria-keyshortcuts')
+      button.onkeydown = null
+      button.setAttribute('aria-pressed', String(selectedShelfBooks.has(info.id)))
+      button.onclick = () => {
+        finishShelfSelectionBox()
+        if (fileInput.disabled || !selectedShelfBooks) return
+        if (selectedShelfBooks.has(info.id)) selectedShelfBooks.delete(info.id)
+        else selectedShelfBooks.add(info.id)
+        button.setAttribute('aria-pressed', String(selectedShelfBooks.has(info.id)))
+        paintShelfSelection()
+      }
+      return button
+    }
+    addShelfDragHandle(cover)
     if (info.id === book?.id) button.setAttribute('aria-current', 'true')
     button.onclick = async () => {
       try {
@@ -303,28 +1093,47 @@ function paintLibrary() {
     button.oncontextmenu = event => {
       event.preventDefault()
       if (fileInput.disabled) return
+      renameShelfFolder.hidden = moveShelfFolder.hidden = removeShelfFolder.hidden = true
+      removeBookButton.hidden = false
+      moveShelfBook.hidden = !shelfGroups.length
+      moveShelfBook.onclick = () => {
+        bookActions.hidePopover()
+        button.focus({ preventScroll: true })
+        openShelfMove(info)
+      }
+      const group = effectiveGroup(info)
+      ungroupShelfBook.hidden = !group || group.id !== shelfFilter
+      ungroupShelfBook.onclick = () => {
+        bookActions.hidePopover()
+        if (fileInput.disabled) return
+        if (!moveShelfDocuments(new Set([info.id]))) {
+          showShelfGroupStatus(status.textContent ?? '')
+          button.focus({ preventScroll: true })
+          return
+        }
+        paintLibrary()
+        showShelfGroupStatus('已将「' + displayName + '」移回书架。')
+        focusCurrentShelf()
+      }
       removeBookButton.setAttribute('aria-label', '删除 ' + displayName)
       removeBookButton.onclick = () => {
         bookActions.hidePopover()
-        void removeBook(info).catch(showError)
+        void removeShelfBooks([info]).catch(showError)
       }
-      bookActions.showPopover()
-      const bounds = button.getBoundingClientRect()
-      const fromPointer = event.clientX !== 0 || event.clientY !== 0
-      const x = fromPointer ? event.clientX : bounds.left
-      const y = fromPointer ? event.clientY : bounds.bottom
-      bookActions.style.left = Math.max(0, Math.min(x, innerWidth - bookActions.offsetWidth)) + 'px'
-      bookActions.style.top = Math.max(0, Math.min(y, innerHeight - bookActions.offsetHeight)) + 'px'
-      removeBookButton.focus({ preventScroll: true })
+      showShelfTileActions(event, button, shelfGroups.length ? moveShelfBook : removeBookButton)
     }
     enableShelfDrag(button)
     return button
-  }))
+  })
+  const tiles = [...folders, ...books]
+  const byKey = new Map(tiles.map(tile => [shelfTileKey(tile), tile]))
+  const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
+  shelfGrid.replaceChildren(...orderShelfTiles([...byKey.keys()], order).map(key => byKey.get(key)!))
 }
 
-function positionLabel(position: Position) {
+function positionLabel(position: Position, separator = ' · ') {
   if (book?.pdf) return '第 ' + (position.block + 1) + ' 页'
-  return '第 ' + (position.block + 1) + ' 段 · 原文偏移 ' + position.offset
+  return '第 ' + (position.block + 1) + ' 段' + separator + '原文偏移 ' + position.offset
 }
 
 function positionPercentage(position: Position) {
@@ -365,7 +1174,7 @@ function historyTimeLabel(item: Session) {
   const start = new Date(item.start)
   const date = historyDate.format(start)
   const startLabel = date + ' ' + historyTime.format(start)
-  if (!item.end) return startLabel + ' · ' + (item === session ? '阅读中' : '结束时间缺失')
+  if (!item.end) return startLabel + '　' + (item === session ? '阅读中' : '结束时间缺失')
 
   const end = new Date(item.end)
   const endDate = historyDate.format(end)
@@ -432,7 +1241,7 @@ function paintHistory() {
   paintChoices(history, record.sessions.slice().reverse(), selectedHistory,
     historySelect, historyDelete, historyCancel, '暂无阅读记录', item => {
       const row = document.createElement('p')
-      for (const label of [historyTimeLabel(item), positionLabel(item.from) + ' → ' + positionLabel(item.to)]) {
+      for (const label of [historyTimeLabel(item), positionLabel(item.from, '　') + ' → ' + positionLabel(item.to, '　')]) {
         const line = document.createElement('span')
         line.className = 'sidebar-preview'
         line.textContent = line.title = label
@@ -440,9 +1249,123 @@ function paintHistory() {
       }
       return row
     })
+  if (notebookPanel.open && !historyView.hidden) paintHistoryCalendar()
+}
+
+function localDayKey(day: Date) {
+  return [day.getFullYear(), day.getMonth() + 1, day.getDate()].join('-')
+}
+
+function readingDuration(ms: number) {
+  if (ms === 0) return '0 分钟'
+  const minutes = Math.floor(ms / 60000)
+  if (minutes === 0) return '不足 1 分钟'
+  const hours = Math.floor(minutes / 60)
+  return hours ? hours + ' 小时 ' + minutes % 60 + ' 分钟' : minutes + ' 分钟'
+}
+
+function paintHistoryCalendar() {
+  const now = Date.now()
+  const today = new Date(now)
+  const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' })
+  const selectedYear = historyYear.value
+  const selectedMonth = historyMonth.value || String(today.getMonth())
+  const months = Array.from({ length: 13 }, (_, index) =>
+    new Date(today.getFullYear(), today.getMonth() - index, 1))
+  const years = [...new Set(months.map(month => month.getFullYear()))]
+  if (historyYear.options[0]?.value !== String(years[0])) {
+    historyYear.replaceChildren(...years.map(year => new Option(year + '年', String(year))))
+    if (years.some(year => String(year) === selectedYear)) historyYear.value = selectedYear
+  }
+  const year = Number(historyYear.value)
+  const availableMonths = months.filter(month => month.getFullYear() === year).map(month => month.getMonth())
+  if (historyMonth.options[0]?.value !== String(availableMonths[0]) || historyMonth.length !== availableMonths.length) {
+    historyMonth.replaceChildren(...availableMonths.map(month => new Option(month + 1 + '月', String(month))))
+    if (availableMonths.some(month => String(month) === selectedMonth)) historyMonth.value = selectedMonth
+  }
+  const first = new Date(year, Number(historyMonth.value), 1)
+  const nextMonth = new Date(first.getFullYear(), first.getMonth() + 1, 1)
+  historyCalendar.setAttribute('aria-label', monthLabel.format(first) + '阅读日历')
+  const days = new Map<string, Map<string, { name: string, ms: number }>>()
+  for (const info of library) {
+    const sessions = info.id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + info.id, null)).sessions
+    for (const item of sessions) {
+      const start = Date.parse(item.start)
+      const sessionEnd = item.end ? Date.parse(item.end) : item === session && qualifiesForHistory(item) ? now : NaN
+      const end = Math.min(sessionEnd, now, nextMonth.getTime())
+      let cursor = Math.max(start, first.getTime())
+      while (cursor < end) {
+        const day = new Date(cursor)
+        const next = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
+        const key = localDayKey(day)
+        const books = days.get(key) ?? new Map()
+        const ms = (books.get(info.id)?.ms ?? 0) + Math.min(next, end) - cursor
+        books.set(info.id, { name: info.name, ms })
+        days.set(key, books)
+        cursor = next
+      }
+    }
+  }
+
+  const buttons = new Map<string, HTMLButtonElement>()
+  function selectDay(day: Date) {
+    if (selectedHistoryDay) buttons.get(selectedHistoryDay)?.setAttribute('aria-pressed', 'false')
+    selectedHistoryDay = localDayKey(day)
+    buttons.get(selectedHistoryDay)?.setAttribute('aria-pressed', 'true')
+    const books = [...(days.get(selectedHistoryDay)?.values() ?? [])].sort((a, b) => b.ms - a.ms)
+    element('history-day-title').textContent = historyDate.format(day)
+    element('history-day-total').textContent = books.length
+      ? '总时长 ' + readingDuration(books.reduce((sum, entry) => sum + entry.ms, 0))
+      : '当天没有阅读记录。'
+    element('history-day-books').replaceChildren(...books.map(entry => {
+      const row = document.createElement('li')
+      const title = document.createElement('span')
+      title.textContent = bookDisplayName(entry.name)
+      const duration = document.createElement('span')
+      duration.textContent = readingDuration(entry.ms)
+      row.append(title, duration)
+      return row
+    }))
+    element('history-day').hidden = false
+  }
+
+  const cells = document.createDocumentFragment()
+  let selected: Date | undefined
+  for (const weekday of '日一二三四五六') {
+    const label = document.createElement('span')
+    label.textContent = weekday
+    cells.append(label)
+  }
+  for (let blank = 0; blank < first.getDay(); blank++) cells.append(document.createElement('span'))
+  for (let date = 1; ; date++) {
+    const day = new Date(first.getFullYear(), first.getMonth(), date)
+    if (day >= nextMonth) break
+    const key = localDayKey(day)
+    const ms = [...(days.get(key)?.values() ?? [])].reduce((sum, entry) => sum + entry.ms, 0)
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = String(date)
+    button.dataset.level = String(ms === 0 ? 0 : ms < 15 * 60000 ? 1 : ms < 30 * 60000 ? 2 : ms < 60 * 60000 ? 3 : 4)
+    button.title = historyDate.format(day) + '　' + readingDuration(ms)
+    button.setAttribute('aria-label', button.title)
+    button.setAttribute('aria-pressed', 'false')
+    button.onclick = () => selectDay(day)
+    buttons.set(key, button)
+    if (key === selectedHistoryDay) selected = day
+    cells.append(button)
+  }
+  historyCalendar.replaceChildren(cells)
+  if (selected) selectDay(selected)
+  else element('history-day').hidden = true
+}
+
+historyYear.onchange = historyMonth.onchange = () => {
+  selectedHistoryDay = undefined
+  paintHistoryCalendar()
 }
 
 historySelect.onclick = () => {
+  element<HTMLDetailsElement>('history-sessions').open = true
   selectedHistory = new Set()
   paintHistory()
   history.querySelector('button')?.focus()
@@ -470,7 +1393,7 @@ historyDelete.onclick = () => {
   if (endsSession) session = undefined
   selectedHistory = undefined
   paintSidebar()
-  if (historySelect.disabled) historyPanel.querySelector('summary')?.focus()
+  if (historySelect.disabled) recordViewSwitch.focus()
   else historySelect.focus()
 }
 
@@ -485,18 +1408,39 @@ function paintSidebar() {
 }
 
 const notes = element('notes')
+const notesFilter = element<HTMLSelectElement>('notes-filter')
 const notesSelect = element<HTMLButtonElement>('notes-select')
 const notesDelete = element<HTMLButtonElement>('notes-delete')
 const notesCancel = element<HTMLButtonElement>('notes-cancel')
+const notesTools = element('notes-tools')
+const historyTools = element('history-tools')
+const recordViewSwitch = element<HTMLButtonElement>('record-view-switch')
+
+notebookPanel.addEventListener('toggle', () => {
+  if (notebookPanel.open && !historyView.hidden) paintHistoryCalendar()
+})
+
+recordViewSwitch.onclick = () => {
+  const showHistory = historyView.hidden
+  notes.hidden = notesTools.hidden = notesFilter.hidden = showHistory
+  historyView.hidden = historyTools.hidden = !showHistory
+  if (showHistory) paintHistoryCalendar()
+  recordViewSwitch.textContent = showHistory ? '笔记与画线' : '阅读历程'
+  recordViewSwitch.closest('.reading-sidebar-scroll')?.scrollTo(0, 0)
+}
 
 function paintNotes() {
+  const filter = notesFilter.value
+  const visible = record.notes.filter(item => filter === 'all' ||
+    (filter === 'underline' ? item.underline : !item.underline))
   for (const item of selectedNotes || []) {
-    if (!record.notes.includes(item)) selectedNotes?.delete(item)
+    if (!visible.includes(item)) selectedNotes?.delete(item)
   }
-  const ordered = record.notes.slice().sort(({ at: a }, { at: b }) =>
+  const ordered = visible.sort(({ at: a }, { at: b }) =>
     a.offset - b.offset || a.block - b.block)
+  const empty = filter === 'note' ? '暂无笔记' : filter === 'underline' ? '暂无划线' : '暂无笔记与画线'
   paintChoices(notes, ordered, selectedNotes,
-    notesSelect, notesDelete, notesCancel, '暂无笔记与画线', (item, selecting) => {
+    notesSelect, notesDelete, notesCancel, empty, (item, selecting) => {
     const row = document.createElement('div')
     row.dataset.group = noteGroup(item.at)
     const meta = document.createElement(selecting ? 'span' : 'button')
@@ -508,6 +1452,7 @@ function paintNotes() {
     if (selecting) meta.setAttribute('role', 'img')
     if (meta instanceof HTMLButtonElement) meta.onclick = () => {
       notebookPanel.open = false
+      markReturn()
       if (item.free) content.scrollTop = item.free.y
       else navigate(item.at.block)
       content.focus({ preventScroll: true })
@@ -563,6 +1508,10 @@ function noteGroup(position: Position) {
   return ''
 }
 
+notesFilter.onchange = () => {
+  selectedNotes = undefined
+  paintNotes()
+}
 notesSelect.onclick = () => {
   selectedNotes = new Set()
   paintNotes()
@@ -597,7 +1546,7 @@ function saveLast(id: string | null) {
   saveLocal('lastBook', id && { id, at: new Date().toISOString() })
 }
 
-function saveRecord(sync = onComputer) {
+function saveRecord(sync = onComputer || readerPlatform.android) {
   if (!book) return
   const sessions = session && !qualifiesForHistory(session)
     ? record.sessions.filter(item => item !== session)
@@ -608,15 +1557,23 @@ function saveRecord(sync = onComputer) {
     clearTimeout(syncTimers.get(id))
     syncTimers.set(id, setTimeout(() => {
       syncTimers.delete(id)
-      void syncRecord(id).catch(showError)
-      void syncLast().catch(showError)
+      if (readerPlatform.android) {
+        void syncRecord(id).catch(() => {})
+        readerPlatform.syncLast()
+      } else {
+        void syncRecord(id).catch(showError)
+        void syncLast().catch(showError)
+      }
     }, 3000))
   }
   return saved
 }
 
 async function syncRecord(id: string, fromOpen = false) {
-  const remote = await exchangeRecord(id, normalizeRecord(readLocal('record.' + id, null)))
+  const local = normalizeRecord(readLocal('record.' + id, null))
+  const remote = readerPlatform.android
+    ? normalizeRecord(await readerPlatform.exchangeRecord(local))
+    : await exchangeRecord(id, local)
   // Merge again with the record as it is now, since reading went on during the request.
   if (book?.id !== id) {
     saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
@@ -685,6 +1642,27 @@ async function syncAll() {
 
 const syncButton = element<HTMLButtonElement>('sync')
 const syncStatus = element('sync-status')
+const phoneConnection = element<HTMLDetailsElement>('phone-connection')
+const phonePairing = element('phone-pairing')
+
+phoneConnection.addEventListener('toggle', async () => {
+  if (!onComputer || !phoneConnection.open || phonePairing.dataset.loaded) return
+  phonePairing.textContent = '正在读取连接信息…'
+  try {
+    const response = await fetch('/api/phone-connection', { cache: 'no-store' })
+    if (!response.ok) throw new Error('无法读取连接信息，请重启 Reader 服务后重试。')
+    const { addresses, code } = await response.json() as { addresses: string[], code: string }
+    element('phone-addresses').replaceChildren(...addresses.map(address => {
+      const item = document.createElement('li')
+      item.textContent = address
+      return item
+    }))
+    phonePairing.textContent = (addresses.length ? '' : '未找到可用的网络地址。') + '配对码：' + code
+    phonePairing.dataset.loaded = 'true'
+  } catch (error) {
+    phonePairing.textContent = error instanceof Error ? error.message : String(error)
+  }
+})
 const downloadButton = element<HTMLButtonElement>('download-books')
 let remoteBooks: RemoteBook[] = []
 
@@ -723,12 +1701,12 @@ async function syncPhone() {
       await syncAll()
     } catch (error) {
       if (!(error instanceof SyncError) || error.message !== '配对码不对。') throw error
-      const code = window.prompt('输入电脑终端里显示的配对码')?.trim()
+      const code = window.prompt('输入电脑「阅读设置 → 手机连接」里的配对码')?.trim()
       if (!code) throw error
       saveLocal('syncCode', code)
       await syncAll()
     }
-    remoteBooks = await listRemote()
+    remoteBooks = (await listRemote()).map(info => ({ ...info, name: bookFileName(info.name) }))
     saveLocal('lastSync', new Date().toISOString())
     paintSyncStatus()
     paintRemoteBooks()
@@ -745,17 +1723,20 @@ async function syncPhone() {
 
 syncButton.onclick = () => void syncPhone()
 downloadButton.onclick = async () => {
+  if (fileInput.disabled) return
   const ids = Array.from(element('remote-books').querySelectorAll<HTMLInputElement>('input:checked'), box => box.value)
   downloadButton.disabled = syncButton.disabled = true
+  setLibraryBusy(true)
   let failed = 0
   for (const [index, id] of ids.entries()) {
     syncStatus.textContent = '正在下载 ' + (index + 1) + ' / ' + ids.length + '…'
     try {
       const remote = remoteBooks.find(item => item.id === id)!
-      await storeBook(await downloadBook(id))
+      const downloaded = await downloadBook(id)
+      await storeBook({ ...downloaded, name: bookFileName(downloaded.name) })
       const entry = { id, name: remote.name, updated: remote.updated }
       const updated = library.some(info => info.id === id)
-        ? library.map(info => info.id === id ? entry : info)
+        ? library.map(info => info.id === id ? { ...info, ...entry } : info)
         : [...library, entry]
       if (!saveLocal('library', updated)) throw new Error('无法保存书架')
       library = updated
@@ -767,6 +1748,7 @@ downloadButton.onclick = async () => {
   }
   syncStatus.textContent = failed ? '有 ' + failed + ' 本没下载成功。' : '已下载 ' + ids.length + ' 本。'
   syncButton.disabled = false
+  setLibraryBusy(false)
   paintLibrary()
   paintRemoteBooks()
   const last = readLast()
@@ -1007,8 +1989,33 @@ function targetMarker(target: Target) {
   return chapterMarker(target.chapter) + (anchor < 0 ? '' : '-' + anchor)
 }
 
+// Save the return point relative to a block so mounting preceding blocks cannot move it.
+const returns: { block: number; offset: number }[] = []
+const goBack = element<HTMLButtonElement>('go-back')
+
+function markReturn() {
+  const top = content.getBoundingClientRect().top + content.clientTop
+  const block = readingBlocks.indexAt(top)
+  returns.push({ block, offset: top - (readingBlocks.bounds(block)?.top ?? top) })
+  goBack.hidden = false
+}
+
+goBack.onclick = () => {
+  const target = returns.pop()
+  if (target) {
+    readingBlocks.show(target.block)
+    const top = content.getBoundingClientRect().top + content.clientTop
+    const bounds = readingBlocks.bounds(target.block)
+    if (bounds) content.scrollTop += bounds.top + target.offset - top
+  }
+  goBack.hidden = !returns.length
+  checkpoint()
+  content.focus({ preventScroll: true })
+}
+
 function jumpToChapter(target: Target) {
   epubNavigation.open = false
+  markReturn()
   navigate(chapterBlocks[target.chapter], undefined, targetMarker(target))
   content.focus({ preventScroll: true })
 }
@@ -1061,8 +2068,8 @@ function prepareEpub(book?: Book) {
     const block = book.blocks[index]
     presentation(index).markers.push({ ...marker, offset: Math.min(marker.offset, block.offset + block.text.length) })
   }
-  for (const [key, blob, width, height] of book.epub.assets) {
-    epubAssets.set(key, { url: URL.createObjectURL(blob), width, height })
+  for (const [key, blob, width, height, localUrl] of book.epub.assets) {
+    epubAssets.set(key, { url: localUrl ?? URL.createObjectURL(blob), width, height })
   }
   book.epub.chapters.forEach((chapter, index) => {
     const seen = new Set<string>()
@@ -1165,6 +2172,8 @@ async function openBook(id: string, refresh = false) {
   searchRevision++
   closePdf()
   book = loaded
+  returns.length = 0
+  goBack.hidden = true
   selectedHistory = undefined
   prepareEpub(book)
   selectedNotes = undefined
@@ -1177,10 +2186,9 @@ async function openBook(id: string, refresh = false) {
   element<HTMLInputElement>('query').value = ''
   element('title').textContent = book.epub?.title || book.name
   element('empty').hidden = true
-  settingsPanel.hidden = notebookPanel.hidden = content.hidden = Boolean(book.pdf)
-  historyPanel.hidden = false
+  settingsPanel.hidden = searchPanel.hidden = notebookPanel.hidden = content.hidden = Boolean(book.pdf)
   if (book.pdf) {
-    settingsPanel.open = notebookPanel.open = false
+    settingsPanel.open = searchPanel.open = notebookPanel.open = false
     readingBlocks.reset()
     paintMarginNotes()
     paintProgress()
@@ -1206,7 +2214,7 @@ async function openBook(id: string, refresh = false) {
       }
     }
   }
-  if (onComputer) {
+  if (onComputer || readerPlatform.android) {
     const hidden = element('local-layout').hidden
     const opening = openingRecordView = {
       id, position: hidden ? record.position : currentPosition(), pending: true, moved: false, needsRestore: hidden,
@@ -1231,67 +2239,98 @@ const folderInput = element<HTMLInputElement>('folder')
 const addFolder = element<HTMLButtonElement>('add-folder')
 const folderStatus = element('folder-status')
 
-async function removeBook(info: BookInfo) {
-  if (fileInput.disabled || !window.confirm(onComputer
-    ? '从本地书架删除「' + info.name + '」？原文件、阅读记录和笔记会保留。'
-    : '从手机删除「' + info.name + '」？阅读记录和笔记已同步到电脑。')) return
-  setLibraryBusy(true)
-  try {
-    if (!onComputer) {
-      // End the running session first so its end time reaches the computer.
-      if (book?.id === info.id) endSession()
-      try {
-        await syncRecord(info.id)
-      } catch (error) {
-        status.textContent = '没同步成功，先不删：' + (error instanceof Error ? error.message : String(error))
-        return
-      }
-    }
-    const db = await database
-    const previous = library
-    const updated = library.filter(item => item.id !== info.id)
-    if (!saveLocal('library', updated)) return
-    library = updated
+async function deleteShelfBook(info: BookInfo) {
+  if (!onComputer) {
+    // End the running session first so its end time reaches the computer.
+    if (book?.id === info.id) endSession()
     try {
-      await new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction('books', 'readwrite')
-        transaction.oncomplete = () => resolve()
-        transaction.onabort = () => reject(transaction.error)
-        transaction.objectStore('books').delete(info.id)
-      })
+      await syncRecord(info.id)
     } catch (error) {
-      library = previous
-      saveLocal('library', previous)
-      throw error
+      throw new Error('同步阅读记录失败：' + (error instanceof Error ? error.message : String(error)))
     }
-    if (readLast()?.id === info.id) saveLast(null)
-    if (onComputer) void deleteRemoteBook(info.id).catch(showError)
-    if (book?.id === info.id) {
-      endSession()
-      closeNoteEditor()
-      endAiChat()
-      closePdf()
-      book = undefined
-      openingRecordView = undefined
-      searchRevision++
-      resetSelectionMenu()
-      prepareEpub()
-      readingBlocks.reset()
-      paintMarginNotes()
-      content.hidden = true
-      settingsPanel.hidden = notebookPanel.hidden = historyPanel.hidden = true
-      settingsPanel.open = notebookPanel.open = historyPanel.open = false
-      element('empty').hidden = false
-    }
-    paintLibrary()
-    status.textContent = '已从书架删除「' + info.name + '」。'
-  } finally {
-    setLibraryBusy(false)
+  }
+  const db = await database
+  if (!db) throw new Error('无法访问本地书架。')
+  const previous = library
+  const updated = library.filter(item => item.id !== info.id)
+  if (!saveLocal('library', updated)) throw new Error(status.textContent ?? '无法保存书架。')
+  library = updated
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('books', 'readwrite')
+      transaction.oncomplete = () => resolve()
+      transaction.onabort = () => reject(transaction.error)
+      transaction.objectStore('books').delete(info.id)
+    })
+  } catch (error) {
+    library = previous
+    saveLocal('library', previous)
+    throw error
+  }
+  if (readLast()?.id === info.id) saveLast(null)
+  if (book?.id === info.id) {
+    endSession()
+    closeNoteEditor()
+    endAiChat()
+    closePdf()
+    book = undefined
+    openingRecordView = undefined
+    searchRevision++
+    resetSelectionMenu()
+    prepareEpub()
+    readingBlocks.reset()
+    paintMarginNotes()
+    content.hidden = true
+    searchPanel.hidden = notebookPanel.hidden = true
+    settingsPanel.open = searchPanel.open = notebookPanel.open = false
+    element('empty').hidden = false
   }
 }
 
-async function importBook(file: File, name = file.name) {
-  const pdf = /\.pdf$/i.test(file.name) ? file.slice(0, file.size, 'application/pdf') : undefined
+async function removeShelfBooks(chosen: BookInfo[], batch = false) {
+  if (fileInput.disabled || !chosen.length) return
+  const subject = batch ? '所选 ' + chosen.length + ' 份文档' : '「' + chosen[0].name + '」'
+  const message = onComputer
+    ? '从本地书架删除' + subject + '？原文件、阅读记录和笔记会保留。'
+    : '从手机删除' + subject + '？阅迹会先同步各文档的阅读记录和笔记，成功后再删除。'
+  if (!window.confirm(message)) return
+  setLibraryBusy(true)
+  let removed = 0
+  const failures: string[] = []
+  try {
+    showShelfGroupStatus('正在删除 ' + chosen.length + ' 份文档…')
+    for (const info of chosen) {
+      try {
+        await deleteShelfBook(info)
+      } catch (error) {
+        failures.push('「' + info.name + '」未删除：' + (error instanceof Error ? error.message : String(error)))
+        continue
+      }
+      removed++
+      selectedShelfBooks?.delete(info.id)
+      if (onComputer) {
+        try {
+          await uploading
+          await deleteRemoteBook(info.id)
+        } catch (error) {
+          failures.push('「' + info.name + '」已从本地删除，同步副本删除失败：' + (error instanceof Error ? error.message : String(error)))
+        }
+      }
+    }
+    paintLibrary()
+    const result = batch ? '已从书架删除 ' + removed + ' 份文档。' : removed ? '已从书架删除' + subject + '。' : ''
+    const message = [result, ...failures].filter(Boolean).join(' ')
+    status.textContent = message
+    showShelfGroupStatus(message)
+  } finally {
+    setLibraryBusy(false)
+    if (batch) finishShelfSelection.focus()
+  }
+}
+
+async function importBook(file: File) {
+  const name = file.name
+  const pdf = /\.pdf$/i.test(name) ? file.slice(0, file.size, 'application/pdf') : undefined
   const imported = /\.epub$/i.test(file.name) ? await readEpub(file) : undefined
   const text = imported?.text ?? (pdf ? '' : await file.text())
   let parsed: { id: string; blocks: Block[] }
@@ -1336,7 +2375,12 @@ async function importBook(file: File, name = file.name) {
 function setLibraryBusy(busy: boolean) {
   fileInput.disabled = busy
   addFolder.disabled = busy
-  if (busy) bookActions.hidePopover()
+  createShelfGroup.disabled = busy
+  if (busy) {
+    finishShelfSelectionBox()
+    bookActions.hidePopover()
+  }
+  paintShelfSelection()
 }
 
 fileInput.hidden = false
@@ -1360,7 +2404,10 @@ fileInput.onchange = async () => {
   }
 }
 
-addFolder.onclick = () => folderInput.click()
+addFolder.onclick = () => {
+  shelfMoreMenu.hidePopover()
+  folderInput.click()
+}
 folderInput.onchange = async () => {
   const files = Array.from(folderInput.files || [])
   folderInput.value = ''
@@ -1383,7 +2430,7 @@ folderInput.onchange = async () => {
     for (const [index, file] of documents.entries()) {
       folderStatus.textContent = '正在读取文件 ' + (index + 1) + ' / ' + documents.length + '…'
       try {
-        const imported = await importBook(file, file.webkitRelativePath || file.name)
+        const imported = await importBook(file)
         if (imported.added) added++
         else if (imported.upgraded) {
           upgraded++
@@ -1423,7 +2470,8 @@ element<HTMLFormElement>('search-form').onsubmit = async event => {
       const button = document.createElement('button')
       button.textContent = '第 ' + (hit.block + 1) + ' 段 · ' + hit.preview
       button.onclick = () => {
-        settingsPanel.open = false
+        searchPanel.open = false
+        markReturn()
         navigate(hit.block, hit)
         content.focus({ preventScroll: true })
       }
@@ -1688,7 +2736,7 @@ function openNoteEditor(draft: NonNullable<typeof noteDraft>, note?: Note) {
     layoutMarginNotes()
     if (before !== undefined) content.scrollTop += marginNoteLineTop(draft.at) - before
     else if (draft.free) {
-      const bottom = draft.free.y + noteEditor.offsetHeight
+      const bottom = draft.free.y + noteEditor.offsetHeight + noteEditorActions.offsetHeight
       content.scrollTop = Math.max(content.scrollTop, bottom - content.clientHeight)
     }
     scrollMarginNotes()
@@ -1727,10 +2775,18 @@ function paintMarginNotes() {
       const card = document.createElement('button')
       card.type = 'button'
       card.className = 'margin-note'
-      card.textContent = note.text
+      if (note.free) {
+        const text = document.createElement('span')
+        text.className = 'free-note-text'
+        text.textContent = note.text
+        card.append(text)
+      } else card.textContent = note.text
       card.toggleAttribute('data-free', !!note.free)
       card.onclick = () => openNoteEditor({ at: note.at, excerpt: note.excerpt, free: note.free }, note)
-      if (note.free) enableFreeNoteDrag(card, note)
+      if (note.free) {
+        enableFreeNoteDrag(card, note)
+        enableFreeNoteResize(card, size => updateFreeNote(note, { ...note.free!, ...size }, note.at))
+      }
       marginNoteTrack.append(card)
       marginNoteResize.observe(card)
       savedMarginNotes.push({ card, note })
@@ -1740,15 +2796,84 @@ function paintMarginNotes() {
 }
 
 function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
-  let drag: { id: number; x: number; y: number; left: number; top: number; scroll: number } | undefined
   let moved = false
   const edit = card.onclick
   card.onclick = event => {
     if (!moved || event.detail === 0) edit?.call(card, event)
     moved = false
   }
-  card.onpointerdown = event => {
+  enableNoteDrag(card, card, position => {
+    const at = currentPosition(content.getBoundingClientRect().top + position.y - content.scrollTop)
+    updateFreeNote(note, { ...note.free, ...position }, at)
+  }, didMove => { moved = didMove })
+}
+
+function updateFreeNote(note: Note, free: FreeNotePosition, at: Position) {
+  const previous = { at: note.at, free: note.free, updated: note.updated }
+  Object.assign(note, { at, free, updated: new Date().toISOString() })
+  if (saveRecord()) paintNotes()
+  else Object.assign(note, previous)
+  layoutMarginNotes()
+}
+
+function enableFreeNoteResize(card: HTMLElement, onResize: (size: { width: number; height: number }) => void) {
+  const handle = document.createElement('span')
+  handle.className = 'free-note-resize'
+  handle.title = '拖动调整便签大小'
+  handle.setAttribute('aria-hidden', 'true')
+  card.append(handle)
+  let start: { id: number; x: number; y: number; width: number; height: number; minHeight: number } | undefined
+  handle.onpointerdown = event => {
     if (!event.isPrimary || event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    start = {
+      id: event.pointerId, x: event.clientX, y: event.clientY,
+      width: card.offsetWidth, height: card.offsetHeight,
+      minHeight: parseFloat(getComputedStyle(card).minHeight) || 64,
+    }
+    handle.setPointerCapture(event.pointerId)
+  }
+  handle.onclick = event => event.stopPropagation()
+  function sizeAt(event: PointerEvent) {
+    if (start?.id !== event.pointerId) return
+    return {
+      width: Math.min(content.clientWidth, Math.max(144, start.width + event.clientX - start.x)),
+      height: Math.min(content.clientHeight, Math.max(start.minHeight, start.height + event.clientY - start.y)),
+    }
+  }
+  function clearPreview() {
+    start = undefined
+    card.style.removeProperty('--resize-width')
+    card.style.removeProperty('--resize-height')
+  }
+  handle.onpointermove = event => {
+    const size = sizeAt(event)
+    if (!size) return
+    card.style.setProperty('--resize-width', size.width + 'px')
+    card.style.setProperty('--resize-height', size.height + 'px')
+  }
+  handle.onpointerup = event => {
+    if (start?.id !== event.pointerId) return
+    const size = event.clientX !== start.x || event.clientY !== start.y ? sizeAt(event) : undefined
+    clearPreview()
+    if (size) onResize(size)
+  }
+  handle.onlostpointercapture = event => {
+    if (start?.id === event.pointerId) clearPreview()
+  }
+}
+
+function enableNoteDrag(
+  card: HTMLElement,
+  handle: HTMLElement,
+  onDrop: (position: FreeNotePosition) => void,
+  onMove?: (moved: boolean) => void,
+) {
+  let drag: { id: number; x: number; y: number; left: number; top: number; scroll: number } | undefined
+  let moved = false
+  handle.onpointerdown = event => {
+    if (!card.hasAttribute('data-free') || !event.isPrimary || event.button !== 0) return
     const rect = card.getBoundingClientRect()
     const viewport = content.getBoundingClientRect()
     drag = {
@@ -1757,13 +2882,13 @@ function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
       scroll: content.scrollTop,
     }
     moved = false
-    card.setPointerCapture(event.pointerId)
+    onMove?.(false)
+    handle.setPointerCapture(event.pointerId)
+    window.addEventListener('wheel', scrollWhileDragging, { capture: true, passive: false })
   }
-  function move(event: PointerEvent) {
-    if (!drag || drag.id !== event.pointerId) return
-    const dx = event.clientX - drag.x
-    const dy = event.clientY - drag.y
-    if (!moved && Math.hypot(dx, dy) < 5) return
+  function move(dx: number, dy: number, force = false) {
+    if (!drag || (!moved && !force && Math.hypot(dx, dy) < 5)) return
+    if (!moved) onMove?.(true)
     moved = true
     const x = Math.max(0, Math.min(drag.left + dx, content.clientWidth - card.offsetWidth))
     const y = Math.max(0, Math.min(drag.top + dy + content.scrollTop - drag.scroll, content.scrollHeight))
@@ -1771,33 +2896,52 @@ function enableFreeNoteDrag(card: HTMLButtonElement, note: Note) {
     card.setAttribute('data-dragging', '')
     return { x: x / content.clientWidth, y }
   }
+  function movePointer(event: PointerEvent) {
+    if (drag?.id === event.pointerId) return move(event.clientX - drag.x, event.clientY - drag.y)
+  }
+  function scrollWhileDragging(event: WheelEvent) {
+    if (!drag || event.ctrlKey) return
+    const mode = event.deltaMode
+    if (!event.deltaY) return
+    const scale = mode === 2 ? content.clientHeight
+      : mode === 1 ? parseFloat(getComputedStyle(content).lineHeight) || 16 : 1
+    event.preventDefault()
+    const before = content.scrollTop
+    content.scrollTop += event.deltaY * scale
+    if (content.scrollTop !== before) {
+      scrollMarginNotes()
+      move(event.clientX - drag.x, event.clientY - drag.y, true)
+    }
+  }
   function clearDrag() {
     drag = undefined
+    window.removeEventListener('wheel', scrollWhileDragging, true)
     card.style.translate = ''
     card.removeAttribute('data-dragging')
   }
-  card.onpointermove = move
-  card.onpointerup = event => {
+  handle.onpointermove = movePointer
+  handle.onpointerup = event => {
     if (drag?.id !== event.pointerId) return
-    const position = move(event)
+    const position = movePointer(event)
     clearDrag()
-    if (!position) return
-    const { at, free, updated } = note
-    note.at = currentPosition(content.getBoundingClientRect().top + position.y - content.scrollTop)
-    note.free = position
-    note.updated = new Date().toISOString()
-    if (saveRecord()) paintNotes()
-    else {
-      note.at = at
-      note.free = free
-      note.updated = updated
-    }
-    layoutMarginNotes()
+    if (position) onDrop(position)
   }
-  card.onlostpointercapture = event => {
+  handle.onlostpointercapture = event => {
     if (drag?.id === event.pointerId) clearDrag()
   }
 }
+
+enableNoteDrag(noteEditor, element('note-editor-label'), position => {
+  if (!noteDraft?.free) return
+  noteDraft.at = currentPosition(content.getBoundingClientRect().top + position.y - content.scrollTop)
+  noteDraft.free = { ...noteDraft.free, ...position }
+  layoutMarginNotes()
+})
+enableFreeNoteResize(noteEditor, size => {
+  if (!noteDraft?.free) return
+  noteDraft.free = { ...noteDraft.free, ...size }
+  layoutMarginNotes()
+})
 
 function scrollMarginNotes() {
   if (!marginNotes.hidden) marginNoteTrack.style.transform = `translateY(${-content.scrollTop}px)`
@@ -1806,12 +2950,19 @@ function scrollMarginNotes() {
 function layoutMarginNotes() {
   const cards: { card: HTMLElement; at: Position; free?: FreeNotePosition }[] = savedMarginNotes.map(({ card, note }) => {
     card.hidden = note === editingMarginNote
-    return { card: card.hidden ? noteEditor : card, at: note.excerpt?.start ?? note.at, free: note.free }
+    if (card.hidden && noteDraft) {
+      return { card: noteEditor, at: noteDraft.excerpt?.start ?? noteDraft.at, free: noteDraft.free }
+    }
+    return { card, at: note.excerpt?.start ?? note.at, free: note.free }
   })
   if (noteDraft && !editingMarginNote) cards.push({ card: noteEditor, at: noteDraft.at, free: noteDraft.free })
   marginNotes.hidden = !cards.length
   marginNotes.toggleAttribute('data-margin', cards.some(({ free }) => !free))
   if (marginNotes.hidden || !content.clientHeight) return
+  for (const { card, free } of cards) {
+    card.style.setProperty('--free-width', free?.width ? free.width + 'px' : '')
+    card.style.setProperty('--free-height', free?.height ? free.height + 'px' : '')
+  }
   const scrollOrigin = content.getBoundingClientRect().top - content.scrollTop
   const positions = cards.map(({ card, at, free }) => ({
     card, free, top: free?.y ?? marginNoteLineTop(at) - scrollOrigin, height: card.offsetHeight,
@@ -1823,7 +2974,8 @@ function layoutMarginNotes() {
     const y = free ? top : Math.max(top, nextTop)
     card.style.transform = `translate(${x}px, ${y}px)`
     if (!free) nextTop = y + height + 8
-    notesEnd = Math.max(notesEnd, y + height + 8)
+    const actionsHeight = free && card === noteEditor ? noteEditorActions.offsetHeight : 0
+    notesEnd = Math.max(notesEnd, y + height + actionsHeight + 8)
   }
   const textEnd = (content.lastElementChild?.getBoundingClientRect().bottom ?? scrollOrigin) - scrollOrigin
   const epubTail = book?.epub ? parseFloat(getComputedStyle(content, '::after').height) || 0 : 0
@@ -1878,12 +3030,18 @@ scrollThumb.onpointerup = scrollThumb.onpointercancel = () => {
 }
 const marginNoteResize = new ResizeObserver(layoutMarginNotes)
 marginNoteResize.observe(noteEditor)
+marginNoteResize.observe(noteEditorActions)
 marginNoteResize.observe(content)
 new MutationObserver(layoutMarginNotes).observe(content, { childList: true })
 element('note-editor-cancel').onclick = () => {
   closeNoteEditor()
   content.focus({ preventScroll: true })
 }
+content.addEventListener('pointerdown', event => {
+  if (event.isPrimary && event.button === 0 && event.target === content && noteDraft?.free) {
+    closeNoteEditor()
+  }
+})
 noteEditor.onkeydown = event => {
   if (event.key !== 'Escape' || event.isComposing) return
   event.preventDefault()
@@ -1897,12 +3055,15 @@ noteEditor.onsubmit = event => {
   if (!text) return
   const note = editingMarginNote
   if (note) {
-    const { text: previous, updated } = note
+    const previous = { text: note.text, updated: note.updated, at: note.at, free: note.free }
+    if (noteDraft.free) {
+      note.at = noteDraft.at
+      note.free = noteDraft.free
+    }
     note.text = text
     note.updated = new Date().toISOString()
     if (!saveRecord()) {
-      note.text = previous
-      note.updated = updated
+      Object.assign(note, previous)
       return
     }
     paintNotes()
@@ -2087,13 +3248,22 @@ function setBookshelf(expanded: boolean) {
     for (const panel of readingPanels) panel.open = false
   }
   if (bookshelves[0].hidden === !expanded) return
+  if (!expanded) finishShelfSelectionBox()
   const focusWasOnShelf = Array.from(bookshelves).some(shelf => shelf.contains(document.activeElement))
   for (const shelf of bookshelves) shelf.hidden = !expanded
   for (const view of readingViews) view.inert = expanded
   if (!expanded && focusWasOnShelf) libraryButton.focus()
   libraryButton.setAttribute('aria-expanded', String(expanded))
 }
-libraryButton.onclick = () => setBookshelf(bookshelves[0].hidden)
+let leavingAndroidReader = false
+libraryButton.onclick = () => {
+  if (readerPlatform.android) {
+    leavingAndroidReader = true
+    endSession()
+    if (book) clearTimeout(syncTimers.get(book.id))
+    readerPlatform.close()
+  } else setBookshelf(bookshelves[0].hidden)
+}
 window.addEventListener('reader:open-library', () => setBookshelf(true))
 window.addEventListener('reader:close-library', () => setBookshelf(false))
 for (const panel of readingPanels) {
@@ -2304,6 +3474,7 @@ document.addEventListener('click', event => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) checkpoint()
   else if (onComputer && book) void catchUp(book.id).catch(showError)
+  else if (readerPlatform.android && book) void syncRecord(book.id, true).catch(() => {})
 })
 
 // Back at the computer: pick up what the phone read meanwhile, before a scroll here stamps an old position as new.
@@ -2430,11 +3601,21 @@ function renderMarkdown(text: string): DocumentFragment {
 const aiSettings = element<HTMLDetailsElement>('ai-settings')
 const aiSettingsForm = element<HTMLFormElement>('ai-settings-form')
 const aiSettingsStatus = element('ai-settings-status')
+const aiProvider = element<HTMLSelectElement>('ai-provider')
+const aiApiFields = element('ai-api-fields')
+const aiCodexHelp = element('ai-codex-help')
+const aiCodexModel = element<HTMLSelectElement>('ai-codex-model')
+const aiCodexEffort = element<HTMLSelectElement>('ai-codex-effort')
+const aiCodexModelStatus = element('ai-codex-model-status')
+let codexModels: { id: string, name: string, efforts: string[] }[] | undefined
+let codexModelsLoading = false
 const aiUrl = element<HTMLInputElement>('ai-url')
 const aiKey = element<HTMLInputElement>('ai-key')
 const aiModel = element<HTMLInputElement>('ai-model')
 const aiPromptAsk = element<HTMLTextAreaElement>('ai-prompt-ask')
 const aiPromptTranslate = element<HTMLTextAreaElement>('ai-prompt-translate')
+const aiTemplateAsk = element<HTMLTextAreaElement>('ai-template-ask')
+const aiTemplateTranslate = element<HTMLTextAreaElement>('ai-template-translate')
 let aiConfigured = false
 
 async function aiRequest(path: string, init?: RequestInit) {
@@ -2443,11 +3624,133 @@ async function aiRequest(path: string, init?: RequestInit) {
   return response
 }
 
-function showAiSettings(settings: { url: string, model: string, prompts: { ask: string, translate: string }, configured: boolean, hasKey: boolean }) {
+function updateAiProvider() {
+  const useCodex = aiProvider.value === 'codex'
+  aiApiFields.hidden = useCodex
+  aiCodexHelp.hidden = !useCodex
+  aiUrl.disabled = useCodex
+  if (useCodex && aiSettings.open) {
+    void loadCodexModels()
+    void refreshCodexLoginButton()
+  }
+}
+
+aiProvider.onchange = updateAiProvider
+aiSettings.addEventListener('toggle', updateAiProvider)
+
+function showCodexEfforts(effort = '') {
+  const model = codexModels?.find(model => model.id === aiCodexModel.value)
+  const efforts = model?.efforts ?? (aiCodexModel.value && effort ? [effort] : [])
+  aiCodexEffort.replaceChildren(new Option('模型默认', ''), ...efforts.map(value => new Option(value, value)))
+  aiCodexEffort.value = efforts.includes(effort) ? effort : ''
+  aiCodexEffort.disabled = !efforts.length
+}
+
+function showCodexModel(model: string, effort: string) {
+  const options = (codexModels ?? []).map(item => new Option(item.name, item.id))
+  if (model && !options.some(option => option.value === model)) options.push(new Option(model + '（已保存）', model))
+  aiCodexModel.replaceChildren(new Option('自动选择', ''), ...options)
+  aiCodexModel.value = model
+  showCodexEfforts(effort)
+}
+
+let codexSelectionSave = Promise.resolve()
+
+function saveCodexSelection() {
+  const body = JSON.stringify({ codexModel: aiCodexModel.value, codexEffort: aiCodexEffort.value })
+  aiSettingsStatus.textContent = '正在保存 Codex 选择…'
+  const pending = codexSelectionSave.then(async () => {
+    try {
+      await aiRequest('settings', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body, keepalive: true,
+      })
+      if (codexSelectionSave === pending) aiSettingsStatus.textContent = '已保存。'
+    } catch (error) {
+      if (codexSelectionSave === pending) aiSettingsStatus.textContent = error instanceof Error ? error.message : String(error)
+    }
+  })
+  codexSelectionSave = pending
+}
+
+aiCodexModel.onchange = () => {
+  showCodexEfforts()
+  saveCodexSelection()
+}
+aiCodexEffort.onchange = saveCodexSelection
+
+async function loadCodexModels() {
+  if (codexModels || codexModelsLoading) return
+  codexModelsLoading = true
+  aiCodexModelStatus.hidden = false
+  aiCodexModelStatus.textContent = '正在加载 Codex 模型…'
+  try {
+    const response = await fetch('/api/ai/codex-models', { cache: 'no-store' })
+    if (response.status === 404) throw new Error('请重启 Reader 服务并刷新页面，以加载 Codex 模型列表。')
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.error || '无法读取 Codex 模型列表。')
+    codexModels = result
+    showCodexModel(aiCodexModel.value, aiCodexEffort.value)
+    aiCodexModelStatus.hidden = true
+  } catch (error) {
+    aiCodexModelStatus.textContent = error instanceof Error ? error.message : String(error)
+  } finally {
+    codexModelsLoading = false
+  }
+}
+
+const codexLoginButton = element<HTMLButtonElement>('ai-codex-login')
+const codexVerifyLink = element<HTMLAnchorElement>('ai-codex-verify')
+const codexLoginStatus = element('ai-codex-login-status')
+
+async function refreshCodexLoginButton() {
+  if (codexLoginButton.disabled) return
+  codexLoginButton.disabled = true
+  try {
+    const { signedIn } = await (await aiRequest('codex-status', { cache: 'no-store' })).json()
+    codexLoginButton.textContent = signedIn ? '切换账号' : '登录 ChatGPT'
+  } catch {
+    // The sign-in action remains available if the status check fails.
+  } finally {
+    codexLoginButton.disabled = false
+  }
+}
+
+codexLoginButton.onclick = async () => {
+  codexLoginButton.disabled = true
+  codexVerifyLink.hidden = true
+  codexLoginStatus.textContent = '正在请求设备授权…'
+  try {
+    let state = await (await aiRequest('codex-login', { method: 'POST' })).json()
+    while (state.status === 'pending') {
+      if (state.code && state.url) {
+        codexVerifyLink.href = state.url
+        codexVerifyLink.hidden = false
+        codexLoginStatus.textContent = '请打开授权页面并输入一次性代码 ' + state.code
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      state = await (await aiRequest('codex-login', { cache: 'no-store' })).json()
+    }
+    if (state.status !== 'complete') throw new Error(state.error || '设备授权已结束，请重试。')
+    codexLoginButton.textContent = '切换账号'
+    codexLoginStatus.textContent = ''
+  } catch (error) {
+    codexLoginStatus.textContent = error instanceof Error ? error.message : String(error)
+  } finally {
+    codexVerifyLink.hidden = true
+    codexLoginButton.disabled = false
+  }
+}
+
+function showAiSettings(settings: { provider?: string, url: string, model: string, codexModel?: string, codexEffort?: string, prompts: { ask: string, translate: string }, templates: { ask: string, translate: string }, configured: boolean, hasKey: boolean }) {
+  aiProvider.value = settings.provider ?? 'api'
+  updateAiProvider()
   aiUrl.value = settings.url
   aiModel.value = settings.model
+  showCodexModel(settings.codexModel ?? '', settings.codexEffort ?? '')
   aiPromptAsk.value = settings.prompts.ask
   aiPromptTranslate.value = settings.prompts.translate
+  aiTemplateAsk.value = settings.templates.ask
+  aiTemplateTranslate.value = settings.templates.translate
   aiKey.value = ''
   aiKey.placeholder = settings.hasKey ? '已保存' : ''
   aiConfigured = settings.configured
@@ -2456,7 +3759,8 @@ function showAiSettings(settings: { url: string, model: string, prompts: { ask: 
 function openAiSettings(message: string) {
   settingsPanel.open = aiSettings.open = true
   aiSettingsStatus.textContent = message
-  ;(aiUrl.value ? aiModel : aiUrl).focus()
+  const input = aiProvider.value === 'codex' ? aiCodexModel : aiUrl.value ? aiModel : aiUrl
+  input.focus()
 }
 
 element('ai-openrouter').onclick = () => {
@@ -2470,14 +3774,20 @@ aiSettingsForm.onsubmit = async event => {
   event.preventDefault()
   const save = aiSettingsForm.querySelector<HTMLButtonElement>('button[type="submit"]')!
   save.disabled = true
+  aiCodexModel.disabled = true
+  aiCodexEffort.disabled = true
   aiSettingsStatus.textContent = '正在保存…'
   try {
+    await codexSelectionSave
     const response = await aiRequest('settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        provider: aiProvider.value,
         url: aiUrl.value.trim(), key: aiKey.value.trim(), model: aiModel.value.trim(),
+        codexModel: aiCodexModel.value, codexEffort: aiCodexEffort.value,
         prompts: { ask: aiPromptAsk.value, translate: aiPromptTranslate.value },
+        templates: { ask: aiTemplateAsk.value, translate: aiTemplateTranslate.value },
       }),
     })
     showAiSettings(await response.json())
@@ -2486,6 +3796,8 @@ aiSettingsForm.onsubmit = async event => {
     aiSettingsStatus.textContent = error instanceof Error ? error.message : String(error)
   } finally {
     save.disabled = false
+    aiCodexModel.disabled = false
+    showCodexEfforts(aiCodexEffort.value)
   }
 }
 
@@ -2621,7 +3933,7 @@ element('selection-translate').onclick = () => startAiChat('translate')
 
 if (onComputer) {
   aiSettings.hidden = false
-  void aiRequest('settings').then(response => response.json()).then(showAiSettings).catch(showError)
+  void aiRequest('settings', { cache: 'no-store' }).then(response => response.json()).then(showAiSettings).catch(showError)
 }
 paintLibrary()
 resizeFont(0)
@@ -2649,18 +3961,55 @@ if (/^#[\da-f]{6}$/i.test(savedUnderlineColor)) {
   underlineColor.value = savedUnderlineColor
   content.style.setProperty('--reader-underline-color', underlineColor.value)
 }
-if (!onComputer) {
+settingsPanel.hidden = false
+if (readerPlatform.android) {
+  libraryButton.textContent = '书架'
+  libraryButton.removeAttribute('aria-expanded')
+  libraryButton.removeAttribute('aria-controls')
+  element('phone-connection').hidden = true
+  element('export').hidden = true
+  readingFont.querySelector('[value="local"]')?.remove()
+  element('empty').textContent = '正在打开…'
+  window.addEventListener('reader:android-pause', () => {
+    if (leavingAndroidReader) return
+    endSession()
+    if (book) {
+      clearTimeout(syncTimers.get(book.id))
+      void syncRecord(book.id).catch(() => {})
+    }
+    readerPlatform.syncLast()
+  })
+  window.addEventListener('reader:android-back', () => {
+    if (epubNote.open) epubNote.close()
+    else if (selectionActions.matches(':popover-open')) resetSelectionMenu()
+    else if (noteDraft) closeNoteEditor()
+    else if (!goBack.hidden) goBack.click()
+    else libraryButton.click()
+  })
+} else if (onComputer) {
+  element('phone-connection-info').hidden = false
+} else {
   element('sync-bar').hidden = false
   fileInput.closest('label')!.hidden = true
   addFolder.hidden = true
   paintSyncStatus()
 }
 
-navigator.serviceWorker?.register('/sw.js').catch(() => {})
+if (!readerPlatform.android) navigator.serviceWorker?.register('/sw.js').catch(() => {})
 
 void (async () => {
+  if (readerPlatform.android) {
+    const info = await readerPlatform.openAndroidBook()
+    library = [info]
+    if (!await openBook(info.id)) throw new Error('无法打开手机上的书籍。')
+    readerPlatform.ready()
+    return
+  }
   if (onComputer) await syncLast().catch(showError)
   const last = readLast()
   if (last) await openBook(last.id).catch(showError)
   if (onComputer) await syncAll().catch(showError)
-})()
+})().catch(error => {
+  if (readerPlatform.android) readerPlatform.failed()
+  else showError(error)
+})

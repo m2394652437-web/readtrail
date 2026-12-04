@@ -4,7 +4,7 @@ import type { Epub } from './epub.js'
 export type Position = { block: number; offset: number; chapter?: number }
 export type Session = { start: string; end: string | null; from: Position; to: Position }
 export type Excerpt = { text: string; start: Position; end: Position }
-export type FreeNotePosition = { x: number; y: number }
+export type FreeNotePosition = { x: number; y: number; width?: number; height?: number }
 export type Note = { id: string; updated: string; text: string; at: Position; excerpt?: Excerpt; free?: FreeNotePosition; underline?: true }
 // `deleted` holds note ids and session starts; neither can collide with the other.
 export type Record = { position: Position; positionAt: string; sessions: Session[]; notes: Note[]; deleted: string[] }

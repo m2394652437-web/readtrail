@@ -12,6 +12,7 @@ import { createLibraryHandler, authorized, trustedHost, writeAtomic } from './li
 const routes = {
   '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
+  '/reader-platform.js': ['src/reader-platform.ts', 'text/javascript'],
   '/main.js': ['src/main.ts', 'text/javascript'],
   '/weread.js': ['src/weread.ts', 'text/javascript'],
   '/pdf.js': ['src/pdf.ts', 'text/javascript'],
@@ -79,6 +80,12 @@ if (!code) {
 }
 const handleLibrary = createLibraryHandler({ dir: new URL('data/', import.meta.url), code })
 const handleAi = createAiHandler({ file: new URL('.ai-config', import.meta.url) })
+
+function phoneAddresses() {
+  return Object.values(networkInterfaces()).flat()
+    .filter(address => address.family === 'IPv4' && !address.internal)
+    .map(address => 'http://' + address.address + ':' + port)
+}
 
 function saveKey(value) {
   writeAtomic(keyFile, value + '\n', 0o600)
@@ -179,6 +186,15 @@ createServer((request, response) => {
       send(403, { error: '只能在电脑上使用。' })
       return
     }
+    if (path === '/api/phone-connection') {
+      if (request.method !== 'GET') {
+        response.setHeader('Allow', 'GET')
+        send(405, { error: '请求方式无效。' })
+        return
+      }
+      send(200, { addresses: phoneAddresses(), code })
+      return
+    }
   }
   if (path.startsWith('/api/ai/')) {
     void handleAi(request, response)
@@ -211,8 +227,6 @@ createServer((request, response) => {
   response.end(file.endsWith('.ts') ? stripTypeScriptTypes(source) : source)
 }).listen(port, process.env.HOST || '0.0.0.0', () => {
   console.log('阅读器已启动 · http://127.0.0.1:' + port)
-  for (const address of Object.values(networkInterfaces()).flat()) {
-    if (address.family === 'IPv4' && !address.internal) console.log('手机访问 · http://' + address.address + ':' + port)
-  }
+  for (const address of phoneAddresses()) console.log('手机访问 · ' + address)
   console.log('手机配对码：' + code)
 })

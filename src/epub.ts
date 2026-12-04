@@ -75,7 +75,7 @@ export type Epub = {
   pages?: NavEntry[]
   landmarks?: NavEntry[]
   images: Image[]
-  assets: [string, Blob, number, number][]
+  assets: [string, Blob, number, number, string?][]
   spans: Span[]
 }
 

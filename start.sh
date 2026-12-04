@@ -9,7 +9,8 @@ reader_ready() {
   local page
   page=$(curl -fsS --max-time 1 "$url" 2>/dev/null) || return 1
   [[ "$page" == *'<meta name="reader-build" content="weread">'* ]] &&
-    curl -fsS --max-time 1 "${url}weread.js" -o /dev/null 2>/dev/null
+    curl -fsS --max-time 1 "${url}weread.js" -o /dev/null 2>/dev/null &&
+    curl -fsSI --max-time 1 "${url}api/ai/codex-models" -o /dev/null 2>/dev/null
 }
 
 open_reader() {

@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFileSync, statSync, writeFileSync } from 'node:fs'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createAiHandler } from '../ai.mjs'
 
 const DEFAULTS = {
@@ -25,6 +25,7 @@ async function serve(t) {
   const base = await listen(t, createAiHandler({ file }))
   const call = (path, method = 'GET', body, signal) => fetch(base + path, {
     method, body: body === undefined ? undefined : JSON.stringify(body), signal,
+    headers: { Origin: base, 'Content-Type': 'application/json' },
   })
   return { call, file }
 }
@@ -32,12 +33,34 @@ async function serve(t) {
 test('settings hide the key', async t => {
   const { call } = await serve(t)
   const empty = await (await call('/api/ai/settings')).json()
-  assert.deepEqual(empty, { url: '', model: '', prompts: DEFAULTS, configured: false, hasKey: false })
+  const { templates } = empty
+  assert.match(templates.ask, /\{\{question\}\}/)
+  assert.deepEqual(empty, { url: '', model: '', codexModel: '', codexEffort: '', prompts: DEFAULTS, templates, configured: false, hasKey: false })
   const put = await call('/api/ai/settings', 'PUT', { url: 'http://x/v1', key: 'sk-1', model: 'm', prompts: { ask: 'A', translate: 'T' } })
   assert.equal(put.status, 200)
   const got = await (await call('/api/ai/settings')).json()
-  assert.deepEqual(got, { url: 'http://x/v1', model: 'm', prompts: { ask: 'A', translate: 'T' }, configured: true, hasKey: true })
+  assert.deepEqual(got, { url: 'http://x/v1', model: 'm', codexModel: '', codexEffort: '', prompts: { ask: 'A', translate: 'T' }, templates, configured: true, hasKey: true })
   assert.ok(!JSON.stringify(got).includes('sk-1'))
+})
+
+test('Codex model and effort persist independently of the API model and can be cleared', async t => {
+  const { call, file } = await serve(t)
+  const config = { provider: 'codex', url: '', key: '', model: 'api-model', prompts: DEFAULTS }
+  writeFileSync(file, JSON.stringify(config))
+  assert.equal((await (await call('/api/ai/settings')).json()).codexModel, '')
+
+  assert.equal((await call('/api/ai/settings', 'PUT', { ...config, codexModel: ' codex-model ', codexEffort: 'high' })).status, 200)
+  assert.equal((await call('/api/ai/settings', 'PUT', { ...config, provider: 'api', url: 'http://x' })).status, 200)
+  const saved = await (await call('/api/ai/settings')).json()
+  assert.equal(saved.model, 'api-model')
+  assert.equal(saved.codexModel, 'codex-model')
+  assert.equal(saved.codexEffort, 'high')
+
+  const cleared = await call('/api/ai/settings', 'PUT', { ...config, codexModel: '' })
+  assert.equal(cleared.status, 200)
+  const auto = await cleared.json()
+  assert.equal(auto.codexModel, '')
+  assert.equal(auto.codexEffort, '')
 })
 
 test('blank key keeps the old key', async t => {
@@ -46,6 +69,25 @@ test('blank key keeps the old key', async t => {
   await call('/api/ai/settings', 'PUT', { url: 'http://y', key: '', model: 'm', prompts: DEFAULTS })
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).key, 'sk-1')
   assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+test('changing the Codex selection persists across handler restarts without replacing other settings', async t => {
+  const { call, file } = await serve(t)
+  const config = { provider: 'codex', url: 'http://x', key: 'sk-1', model: 'api-model', prompts: { ask: 'A', translate: 'T' } }
+  assert.equal((await call('/api/ai/settings', 'PUT', config)).status, 200)
+  const selection = { codexModel: 'chosen-model', codexEffort: 'high' }
+  const saved = await call('/api/ai/settings', 'PATCH', selection)
+  assert.equal(saved.status, 200)
+  assert.deepEqual(await saved.json(), selection)
+
+  const base = await listen(t, createAiHandler({ file }))
+  const restored = await (await fetch(base + '/api/ai/settings')).json()
+  assert.equal(restored.codexModel, selection.codexModel)
+  assert.equal(restored.codexEffort, selection.codexEffort)
+  assert.equal(restored.provider, 'codex')
+  assert.equal(restored.model, config.model)
+  assert.deepEqual(restored.prompts, config.prompts)
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).key, config.key)
 })
 
 test('settings reject bad input', async t => {
@@ -112,6 +154,64 @@ test('chat leaves out empty chapter, question for translate, and empty key', asy
 })
 
 const ask = { action: 'ask', book: '书', chapter: '', excerpt: '原文', messages: [{ role: 'user', content: '问' }] }
+
+test('saved custom template controls the message sent to the model', async t => {
+  const { base, seen } = await fakeUpstream(t)
+  const { call } = await serve(t)
+  const templates = { ask: '位置 {{chapter}}\n{{excerpt}}\n{{question}}', translate: '{{excerpt}}' }
+  const saved = await call('/api/ai/settings', 'PUT', { url: base, key: '', model: 'm', prompts: DEFAULTS, templates })
+  assert.equal(saved.status, 200)
+  assert.deepEqual((await (await call('/api/ai/settings')).json()).templates, templates)
+  const res = await call('/api/ai/chat', 'POST', { ...ask, chapter: '第一章', excerpt: '原文含 {{book}}' })
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(seen[0].body.messages[1].content, '位置 第一章\n原文含 {{book}}\n问')
+})
+
+test('Reader authorizes and runs Codex in its own credential directory', async t => {
+  const bin = await mkdtemp(join(tmpdir(), 'reader-codex-test-'))
+  const { call, file } = await serve(t)
+  const terminalAuth = join(bin, 'auth.json')
+  const trace = join(bin, 'trace')
+  writeFileSync(terminalAuth, 'terminal credentials')
+  writeFileSync(join(bin, 'codex'), `#!/bin/sh
+printf '%s\\n' "$CODEX_HOME" >> "$READER_TEST_TRACE"
+case "$*" in
+  *--device-auth*) printf 'Reader credentials' > "$CODEX_HOME/auth.json" ;;
+  *"login status"*) test -f "$CODEX_HOME/auth.json" && printf 'Logged in using ChatGPT' ;;
+  *" exec "*) cat >/dev/null
+    printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Reader reply"}}' ;;
+esac
+`, { mode: 0o700 })
+  const previous = { PATH: process.env.PATH, CODEX_HOME: process.env.CODEX_HOME, READER_TEST_TRACE: process.env.READER_TEST_TRACE }
+  Object.assign(process.env, { PATH: bin + ':' + previous.PATH, CODEX_HOME: bin, READER_TEST_TRACE: trace })
+  t.after(async () => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    await rm(bin, { recursive: true, force: true })
+  })
+
+  assert.equal((await call('/api/ai/settings', 'PUT', { provider: 'codex', url: '', key: '', model: '', prompts: DEFAULTS })).status, 200)
+  assert.deepEqual(await (await call('/api/ai/codex-status')).json(), { signedIn: false })
+  assert.equal((await call('/api/ai/codex-login', 'POST')).status, 200)
+  let status
+  for (let attempt = 0; attempt < 50; attempt++) {
+    status = (await (await call('/api/ai/codex-login')).json()).status
+    if (status !== 'pending') break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(status, 'complete')
+  assert.deepEqual(await (await call('/api/ai/codex-status')).json(), { signedIn: true })
+  const reply = await call('/api/ai/chat', 'POST', ask)
+  assert.equal(reply.status, 200)
+  assert.match(await reply.text(), /Reader reply/)
+  const readerHome = fileURLToPath(file) + '-codex'
+  assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), Array(4).fill(readerHome))
+  assert.equal(statSync(readerHome).mode & 0o777, 0o700)
+  assert.equal(readFileSync(terminalAuth, 'utf8'), 'terminal credentials')
+})
 
 test('chat reports upstream error', async t => {
   const upstream = await fakeUpstream(t, (request, response) => response.writeHead(401).end('bad key'))

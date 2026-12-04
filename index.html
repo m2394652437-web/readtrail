@@ -11,9 +11,9 @@
 </head>
 <body>
   <header id="reader-header" class="top">
-    <strong class="brand">阅迹</strong>
+    <button id="library" class="brand" type="button" aria-label="阅迹书架" aria-expanded="false" aria-controls="local-library-sidebar">阅迹</button>
     <div id="reader-controls">
-      <button id="library" type="button" aria-expanded="false" aria-controls="local-library-sidebar">书架</button>
+      <button id="go-back" type="button" hidden>返回</button>
       <details name="reader-panels" id="settings" class="panel" hidden>
         <summary class="button">阅读设置</summary>
         <section class="panel-body reading-sidebar" aria-label="阅读设置">
@@ -62,22 +62,86 @@
               <option value="88rem">宽</option>
             </select>
           </div>
-          <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
-            <div id="results"></div>
+            <details id="phone-connection">
+              <summary>手机连接</summary>
+              <div id="phone-connection-info" hidden>
+                <p>手机和电脑连到同一网络，用手机浏览器打开下方地址，再进入「阅读设置 → 手机连接」同步。首次同步时输入配对码。</p>
+                <ul id="phone-addresses"></ul>
+                <p id="phone-pairing" role="status"></p>
+              </div>
+              <div id="sync-bar" hidden>
+                <button id="sync" type="button">同步</button>
+                <span id="sync-status" role="status"></span>
+              </div>
+              <section id="remote-library" hidden aria-labelledby="remote-library-title">
+                <h3 id="remote-library-title">电脑书库</h3>
+                <div id="remote-books"></div>
+                <button id="download-books" type="button" disabled>下载所选</button>
+              </section>
+            </details>
             <details id="ai-settings" hidden>
               <summary>AI 设置</summary>
               <form id="ai-settings-form">
-                <label for="ai-url">地址</label>
-                <input id="ai-url" type="url" placeholder="https://api.openai.com/v1" maxlength="500">
-                <button id="ai-openrouter" type="button">用 OpenRouter 免费模型</button>
-                <label for="ai-key">密钥（留空则不改）</label>
-                <input id="ai-key" type="password" autocomplete="off" maxlength="500">
-                <label for="ai-model">模型名</label>
-                <input id="ai-model" maxlength="500">
-                <label for="ai-prompt-ask">询问提示词</label>
-                <textarea id="ai-prompt-ask" rows="4" maxlength="20000"></textarea>
-                <label for="ai-prompt-translate">翻译提示词</label>
-                <textarea id="ai-prompt-translate" rows="4" maxlength="20000"></textarea>
+                <label for="ai-provider">接入方式</label>
+                <select id="ai-provider">
+                  <option value="api">模型 API</option>
+                  <option value="codex">Codex（ChatGPT 账号）</option>
+                </select>
+                <div id="ai-codex-help" hidden>
+                  <label for="ai-codex-model">Codex 模型</label>
+                  <select id="ai-codex-model"><option value="">自动选择</option></select>
+                  <label for="ai-codex-effort">推理强度（Effort）</label>
+                  <select id="ai-codex-effort" disabled><option value="">模型默认</option></select>
+                  <p id="ai-codex-model-status" role="status" hidden></p>
+                  <button id="ai-codex-login" type="button">登录 ChatGPT</button>
+                  <a id="ai-codex-verify" target="_blank" rel="noopener noreferrer" hidden>打开 ChatGPT 授权页面</a>
+                  <p id="ai-codex-login-status" role="status"></p>
+                </div>
+                <div id="ai-api-fields">
+                  <label for="ai-url">地址</label>
+                  <input id="ai-url" type="url" placeholder="https://api.openai.com/v1" maxlength="500">
+                  <button id="ai-openrouter" type="button">用 OpenRouter 免费模型</button>
+                  <label for="ai-key">密钥（留空则不改）</label>
+                  <input id="ai-key" type="password" autocomplete="off" maxlength="500">
+                  <label for="ai-model">模型名</label>
+                  <input id="ai-model" maxlength="500">
+                </div>
+                <details>
+                  <summary>消息模板</summary>
+                  <div id="ai-prompt-fields">
+                    <div class="ai-template-help">
+                      <button type="button" aria-label="消息模板说明" aria-describedby="ai-template-tooltip">ⓘ</button>
+                      <div id="ai-template-tooltip" role="tooltip">
+                        <p>系统提示词设定 AI 的回答方式。用户消息模板决定首条消息发给 AI 的内容，追问附在之后。</p>
+                        <ul>
+                          <li><code>{{book}}</code> 书名（不含文件扩展名）</li>
+                          <li><code>{{chapter}}</code> 章节名，无法识别时为空</li>
+                          <li><code>{{chapterLine}}</code> 带换行和「章节：」的章节名，无法识别时整行省略</li>
+                          <li><code>{{excerpt}}</code> 选中的原文</li>
+                          <li><code>{{question}}</code> 首次询问的问题，翻译时为空</li>
+                        </ul>
+                      </div>
+                    </div>
+                    <details name="ai-template-actions">
+                      <summary>询问</summary>
+                      <div class="ai-template-fields">
+                        <label for="ai-prompt-ask">系统提示词</label>
+                        <textarea id="ai-prompt-ask" rows="4" maxlength="20000"></textarea>
+                        <label for="ai-template-ask">用户消息模板</label>
+                        <textarea id="ai-template-ask" rows="7" maxlength="20000" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+                      </div>
+                    </details>
+                    <details name="ai-template-actions">
+                      <summary>翻译</summary>
+                      <div class="ai-template-fields">
+                        <label for="ai-prompt-translate">系统提示词</label>
+                        <textarea id="ai-prompt-translate" rows="4" maxlength="20000"></textarea>
+                        <label for="ai-template-translate">用户消息模板</label>
+                        <textarea id="ai-template-translate" rows="5" maxlength="20000" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+                      </div>
+                    </details>
+                  </div>
+                </details>
                 <button type="submit">保存</button>
                 <p id="ai-settings-status" role="status"></p>
               </form>
@@ -85,6 +149,17 @@
           </div>
           <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读设置宽度"></button>
           <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读设置高度"></button>
+        </section>
+      </details>
+      <details name="reader-panels" id="document-search" class="panel" hidden>
+        <summary class="button">搜索</summary>
+        <section class="panel-body reading-sidebar" aria-label="文内搜索">
+          <div class="reading-sidebar-scroll">
+            <form id="search-form" class="toolbar"><input id="query" aria-label="文内搜索" placeholder="在文档中搜索" required><button>搜索</button></form>
+            <div id="results"></div>
+          </div>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整搜索面板宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整搜索面板高度"></button>
         </section>
       </details>
       <details name="reader-panels" id="epub-navigation" class="panel" hidden>
@@ -110,19 +185,48 @@
         </nav>
       </details>
       <details name="reader-panels" id="notebook" class="panel" hidden>
-        <summary class="button">笔记与画线</summary>
-        <aside class="panel-body reading-sidebar" aria-label="笔记与画线">
+        <summary class="button">阅读记录</summary>
+        <aside class="panel-body reading-sidebar" aria-label="阅读记录">
           <div class="reading-sidebar-scroll">
-            <div class="toolbar">
-              <button type="button" id="export" class="primary">导出 Markdown</button>
-              <button type="button" id="notes-select">删除记录</button>
-              <button type="button" id="notes-delete" hidden>删除所选</button>
-              <button type="button" id="notes-cancel" hidden>取消</button>
+            <div class="toolbar" id="record-tools">
+              <div class="toolbar" id="notes-tools">
+                <button type="button" id="export" class="primary">导出 Markdown</button>
+                <button type="button" id="notes-select">删除记录</button>
+                <button type="button" id="notes-delete" hidden>删除所选</button>
+                <button type="button" id="notes-cancel" hidden>取消</button>
+              </div>
+              <div class="toolbar" id="history-tools" hidden>
+                <button type="button" id="history-select">删除记录</button>
+                <button type="button" id="history-delete" hidden>删除所选</button>
+                <button type="button" id="history-cancel" hidden>取消</button>
+              </div>
+              <button type="button" id="record-view-switch" aria-controls="notes history-view">阅读历程</button>
             </div>
+            <select id="notes-filter" aria-label="筛选笔记和划线">
+              <option value="all">全部</option>
+              <option value="note">仅笔记</option>
+              <option value="underline">仅划线</option>
+            </select>
             <div id="notes"></div>
+            <div id="history-view" hidden>
+              <div class="toolbar">
+                <select id="history-year" aria-label="阅读历程年份"></select>
+                <select id="history-month" aria-label="阅读历程月份"></select>
+              </div>
+              <div id="history-calendar" role="group" aria-label="本月阅读日历"></div>
+              <div id="history-day" aria-live="polite" hidden>
+                <h3 id="history-day-title"></h3>
+                <p id="history-day-total"></p>
+                <ul id="history-day-books"></ul>
+              </div>
+              <details id="history-sessions">
+                <summary>当前书籍的阅读明细</summary>
+                <div id="history"></div>
+              </details>
+            </div>
           </div>
-          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整笔记与画线宽度"></button>
-          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整笔记与画线高度"></button>
+          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读记录宽度"></button>
+          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读记录高度"></button>
         </aside>
       </details>
       <details name="reader-panels" id="ai-chat" class="panel" hidden>
@@ -146,48 +250,75 @@
           <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整 AI 对话高度"></button>
         </aside>
       </details>
-      <details name="reader-panels" id="reading-history" class="panel" hidden>
-        <summary class="button">阅读记录</summary>
-        <aside class="panel-body reading-sidebar" aria-label="阅读记录">
-          <div class="reading-sidebar-scroll">
-            <div class="toolbar">
-              <button type="button" id="history-select">删除记录</button>
-              <button type="button" id="history-delete" hidden>删除所选</button>
-              <button type="button" id="history-cancel" hidden>取消</button>
-            </div>
-            <div id="history"></div>
-          </div>
-          <button type="button" class="resize-handle reading-sidebar-width" aria-label="调整阅读记录宽度"></button>
-          <button type="button" class="resize-handle reading-sidebar-height" aria-label="调整阅读记录高度"></button>
-        </aside>
-      </details>
     </div>
   </header>
   <div id="local-layout" class="source-layout">
     <section class="bookshelf" id="local-library-sidebar" aria-labelledby="local-library-title" hidden>
       <div class="library-heading">
-        <h2 id="local-library-title">书架</h2>
+        <h2 id="local-library-title"><button id="shelf-tree-toggle" type="button" popovertarget="shelf-tree">书架</button></h2>
       </div>
       <div class="library-imports">
         <button id="sidebar-source-weread" type="button">切换到微信读书</button>
+        <div id="shelf-selection" class="library-groups" role="group" aria-label="批量操作">
+          <button id="select-all-shelf-books" type="button">全选当前视图</button>
+          <output id="shelf-selection-count" aria-live="polite"></output>
+          <button id="move-selected-shelf-books" type="button">移动所选</button>
+          <button id="delete-selected-shelf-books" type="button">删除所选</button>
+          <button id="finish-shelf-selection" type="button">完成</button>
+        </div>
         <label class="button primary">导入文档<input id="file" type="file" accept=".txt,.md,.markdown,.epub,.pdf,application/epub+zip,application/pdf" hidden></label>
-        <button id="add-folder" type="button">添加文件夹</button>
+        <button id="create-shelf-group" type="button">新建文件夹</button>
+        <button id="shelf-more" type="button" popovertarget="shelf-more-menu" aria-label="更多操作">⋯</button>
       </div>
-      <div id="sync-bar" hidden>
-        <button id="sync" type="button">同步</button>
-        <span id="sync-status" role="status"></span>
+      <div id="shelf-more-menu" popover>
+        <button id="select-shelf-books" type="button">选择文档</button>
+        <button id="add-folder" type="button">导入文件夹</button>
       </div>
-      <section id="remote-library" hidden aria-labelledby="remote-library-title">
-        <h3 id="remote-library-title">电脑书库</h3>
-        <div id="remote-books"></div>
-        <button id="download-books" type="button" disabled>下载所选</button>
-      </section>
       <input id="folder" type="file" webkitdirectory multiple hidden>
       <p id="folder-status" role="status"></p>
-      <div id="books" class="shelf-grid"></div>
+      <div class="shelf-layout">
+        <nav id="shelf-tree" aria-label="文件夹" popover></nav>
+        <div>
+          <p id="shelf-group-status" role="status" hidden></p>
+          <p id="shelf-group-empty" hidden>这里还没有内容。</p>
+          <div id="books" class="shelf-grid"></div>
+        </div>
+      </div>
       <div id="book-actions" popover>
+        <button id="move-shelf-book" type="button" hidden>移动到文件夹</button>
+        <button id="ungroup-shelf-book" type="button" hidden>移出文件夹</button>
+        <button id="rename-shelf-folder" type="button" hidden>重命名</button>
+        <button id="move-shelf-folder" type="button" hidden>移动文件夹</button>
+        <button id="remove-shelf-folder" type="button" hidden>删除文件夹</button>
         <button id="remove-book" type="button">删除</button>
       </div>
+      <dialog id="folder-move-dialog" aria-labelledby="folder-move-title">
+        <form id="folder-move-form">
+          <h3 id="folder-move-title">移动文件夹</h3>
+          <label>目标位置 <select id="folder-move-target"></select></label>
+          <p id="folder-move-status" role="status" hidden></p>
+          <div class="toolbar">
+            <button id="cancel-folder-move" type="button">取消</button>
+            <button class="primary" type="submit">移动</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="move-shelf-dialog" aria-labelledby="move-shelf-title">
+        <form id="move-shelf-form">
+          <h3 id="move-shelf-title">移动文档</h3>
+          <label>目标文件夹 <select id="book-group"></select></label>
+          <p id="move-shelf-selection-count" hidden></p>
+          <fieldset id="move-shelf-choices">
+            <legend>选择文档</legend>
+            <div id="move-shelf-list"></div>
+          </fieldset>
+          <p id="move-shelf-status" role="status" hidden></p>
+          <div class="toolbar">
+            <button id="cancel-shelf-move" type="button">取消</button>
+            <button id="confirm-shelf-move" class="primary" type="submit" disabled>移动</button>
+          </div>
+        </form>
+      </dialog>
     </section>
     <main>
       <p id="status" role="status"></p>
@@ -202,9 +333,9 @@
               <label id="note-editor-label" for="note-editor-text">做笔记</label>
               <textarea id="note-editor-text" rows="5" spellcheck="false" placeholder="写下你的笔记"></textarea>
               <div class="note-editor-actions">
-                <button id="note-editor-delete" type="button" hidden>删除笔记</button>
+                <button id="note-editor-delete" type="button" aria-label="删除笔记" title="删除笔记" hidden><span>删除笔记</span><svg class="free-note-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg></button>
                 <button id="note-editor-cancel" type="button">取消</button>
-                <button type="submit" class="primary">保存笔记</button>
+                <button type="submit" class="primary" aria-label="保存笔记" title="保存笔记"><span>保存笔记</span><svg class="free-note-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></button>
               </div>
             </form>
           </div>
@@ -214,8 +345,8 @@
         <button id="selection-free-note" type="button" hidden><span aria-hidden="true">✎</span>添加自由便签</button>
         <button id="selection-note" type="button"><span aria-hidden="true">✎</span>做笔记</button>
         <button id="selection-underline" type="button"><span class="selection-line-icon" aria-hidden="true">A</span>画线</button>
-        <button id="selection-ask" type="button" hidden>询问</button>
-        <button id="selection-translate" type="button" hidden>翻译</button>
+        <button id="selection-ask" type="button" hidden><span aria-hidden="true">?</span>询问</button>
+        <button id="selection-translate" type="button" hidden><span aria-hidden="true">译</span>翻译</button>
         <button id="selection-remove-underline" type="button" hidden><span class="selection-line-icon selection-line-remove" aria-hidden="true">A</span>删除画线</button>
       </div>
     </main>
