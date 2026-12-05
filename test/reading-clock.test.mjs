@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { idleLimit, qualifiesForHistory, openSession, placePosition, closeSession, storedRecord, keepLiveSession, samePosition, openingFor, movedSinceOpen, syncedRecord } from '../src/reading-clock.ts'
+import { idleLimit, qualifiesForHistory, openSession, placePosition, closeSession, storedRecord, keepLiveSession, samePosition, openingFor, movedSinceOpen, readingCalendar, syncedRecord } from '../src/reading-clock.ts'
 
 const p = (block, offset = 0) => ({ block, offset })
 const epoch = new Date(0).toISOString()
@@ -160,4 +160,76 @@ test('syncedRecord brings back the running session and leaves its inputs as they
   assert.deepEqual([previous, merged, opening], copies)
   assert.deepEqual(record.sessions, [old, live()])
   assert.equal(record.sessions[1], previous.sessions[1])
+})
+
+const localMs = (month, day, hour = 0, minute = 0) => new Date(2026, month, day, hour, minute).getTime()
+const stamp = ms => new Date(ms).toISOString()
+const period = (start, end) => ({ start: stamp(start), end: end == null ? null : stamp(end), from: p(0), to: p(1) })
+const calendarBook = (id, sessions, name = id) => ({ id, name, sessions })
+const minute = 60000
+
+test('readingCalendar splits sessions at midnight and clips them to the selected month and now', () => {
+  const book = calendarBook('a', [
+    period(localMs(0, 31, 23, 45), localMs(1, 1, 0, 25)),
+    period(localMs(1, 1, 23, 50), localMs(1, 2, 0, 20)),
+    period(localMs(1, 2, 0, 30), localMs(1, 2, 1)),
+    period(localMs(1, 28, 23, 40), localMs(2, 1, 0, 15)),
+  ])
+  const early = readingCalendar(2026, 1, localMs(1, 2, 0, 40), [book])
+  assert.equal(early.first.getDay(), 0)
+  assert.equal(early.days.length, 28)
+  assert.deepEqual(early.days.filter(day => day.ms).map(day => [day.key, day.ms / minute]), [
+    ['2026-2-1', 35], ['2026-2-2', 30],
+  ])
+  const late = readingCalendar(2026, 1, localMs(2, 3), [book])
+  assert.equal(late.days.at(-1).ms, 20 * minute)
+  assert.equal(readingCalendar(2028, 1, localMs(2, 3), []).days.length, 29)
+})
+
+test('readingCalendar uses actual elapsed time on a local daylight-saving transition', () => {
+  const previousZone = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  try {
+    const book = calendarBook('a', [period(localMs(2, 7, 23, 45), localMs(2, 9, 0, 15))])
+    const { days } = readingCalendar(2026, 2, localMs(2, 10), [book])
+    assert.deepEqual(days.filter(day => day.ms).map(day => day.ms / minute), [15, 23 * 60, 15])
+  } finally {
+    if (previousZone === undefined) delete process.env.TZ
+    else process.env.TZ = previousZone
+  }
+})
+
+test('readingCalendar includes a qualifying running session only for its own book', () => {
+  const start = localMs(1, 1, 12)
+  const books = ['a', 'b'].map(id => calendarBook(id, [period(start, null), period(start - minute, null)]))
+  const live = { bookId: 'b', start: stamp(start) }
+  assert.equal(readingCalendar(2026, 1, start + 9 * minute, books, live).days[0].ms, 0)
+  assert.equal(readingCalendar(2026, 1, start + 10 * minute, books).days[0].ms, 0)
+  const { days: [day] } = readingCalendar(2026, 1, start + 10 * minute, books, live)
+  assert.equal(day.ms, 10 * minute)
+  assert.deepEqual(day.booksByDuration(), [{ name: 'b', ms: 10 * minute }])
+})
+
+test('readingCalendar levels change at fifteen, thirty, and sixty minutes', () => {
+  const durations = [0, 1, 15 * minute - 1, 15 * minute, 30 * minute - 1, 30 * minute, 60 * minute - 1, 60 * minute]
+  const book = calendarBook('a', durations.map((duration, index) => {
+    const start = localMs(1, index + 1, 12)
+    return period(start, start + duration)
+  }))
+  const { days } = readingCalendar(2026, 1, localMs(2, 1), [book])
+  assert.deepEqual(days.slice(0, 8).map(day => day.level), [0, 1, 1, 2, 2, 3, 3, 4])
+})
+
+test('readingCalendar groups by book ID and orders equal durations by library order', () => {
+  const start = localMs(1, 1, 12)
+  const books = [
+    calendarBook('a', [period(start, start + minute), period(start + 2 * minute, start + 3 * minute)], '同名'),
+    calendarBook('b', [period(start, start + 2 * minute)], '第二本'),
+    calendarBook('c', [period(start, start + 4 * minute)], '同名'),
+  ]
+  const { days: [day] } = readingCalendar(2026, 1, localMs(2, 1), books)
+  assert.equal(day.ms, 8 * minute)
+  assert.deepEqual(day.booksByDuration(), [
+    { name: '同名', ms: 4 * minute }, { name: '同名', ms: 2 * minute }, { name: '第二本', ms: 2 * minute },
+  ])
 })

@@ -4,7 +4,7 @@ import { PdfView, renderPdfCover } from './pdf.js'
 import { readEpub, type Epub, type Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
+import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, readingCalendar, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
 import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
 import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
@@ -1282,10 +1282,6 @@ function paintHistory() {
   if (notebookPanel.open && !historyView.hidden) paintHistoryCalendar()
 }
 
-function localDayKey(day: Date) {
-  return [day.getFullYear(), day.getMonth() + 1, day.getDate()].join('-')
-}
-
 function readingDuration(ms: number) {
   if (ms === 0) return '0 分钟'
   const minutes = Math.floor(ms / 60000)
@@ -1313,41 +1309,23 @@ function paintHistoryCalendar() {
     historyMonth.replaceChildren(...availableMonths.map(month => new Option(month + 1 + '月', String(month))))
     if (availableMonths.some(month => String(month) === selectedMonth)) historyMonth.value = selectedMonth
   }
-  const first = new Date(year, Number(historyMonth.value), 1)
-  const nextMonth = new Date(first.getFullYear(), first.getMonth() + 1, 1)
+  const calendarBooks = library.map(({ id, name }) => ({
+    id, name,
+    sessions: id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + id, null)).sessions,
+  }))
+  const live = book && liveStart ? { bookId: book.id, start: liveStart } : undefined
+  const { first, days } = readingCalendar(year, Number(historyMonth.value), now, calendarBooks, live)
   historyCalendar.setAttribute('aria-label', monthLabel.format(first) + '阅读日历')
-  const days = new Map<string, Map<string, { name: string, ms: number }>>()
-  for (const info of library) {
-    const currentBook = info.id === book?.id
-    const sessions = currentBook ? record.sessions : normalizeRecord(readLocal('record.' + info.id, null)).sessions
-    for (const item of sessions) {
-      const start = Date.parse(item.start)
-      const running = currentBook && item.start === liveStart
-      const sessionEnd = item.end ? Date.parse(item.end) : running && qualifiesForHistory(item, now) ? now : NaN
-      const end = Math.min(sessionEnd, now, nextMonth.getTime())
-      let cursor = Math.max(start, first.getTime())
-      while (cursor < end) {
-        const day = new Date(cursor)
-        const next = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
-        const key = localDayKey(day)
-        const books = days.get(key) ?? new Map()
-        const ms = (books.get(info.id)?.ms ?? 0) + Math.min(next, end) - cursor
-        books.set(info.id, { name: info.name, ms })
-        days.set(key, books)
-        cursor = next
-      }
-    }
-  }
 
   const buttons = new Map<string, HTMLButtonElement>()
-  function selectDay(day: Date) {
+  function selectDay(day: typeof days[number]) {
     if (selectedHistoryDay) buttons.get(selectedHistoryDay)?.setAttribute('aria-pressed', 'false')
-    selectedHistoryDay = localDayKey(day)
-    buttons.get(selectedHistoryDay)?.setAttribute('aria-pressed', 'true')
-    const books = [...(days.get(selectedHistoryDay)?.values() ?? [])].sort((a, b) => b.ms - a.ms)
-    element('history-day-title').textContent = historyDate.format(day)
+    selectedHistoryDay = day.key
+    buttons.get(day.key)?.setAttribute('aria-pressed', 'true')
+    const books = day.booksByDuration()
+    element('history-day-title').textContent = historyDate.format(day.date)
     element('history-day-total').textContent = books.length
-      ? '总时长 ' + readingDuration(books.reduce((sum, entry) => sum + entry.ms, 0))
+      ? '总时长 ' + readingDuration(day.ms)
       : '当天没有阅读记录。'
     element('history-day-books').replaceChildren(...books.map(entry => {
       const row = document.createElement('li')
@@ -1362,28 +1340,24 @@ function paintHistoryCalendar() {
   }
 
   const cells = document.createDocumentFragment()
-  let selected: Date | undefined
+  let selected: typeof days[number] | undefined
   for (const weekday of '日一二三四五六') {
     const label = document.createElement('span')
     label.textContent = weekday
     cells.append(label)
   }
   for (let blank = 0; blank < first.getDay(); blank++) cells.append(document.createElement('span'))
-  for (let date = 1; ; date++) {
-    const day = new Date(first.getFullYear(), first.getMonth(), date)
-    if (day >= nextMonth) break
-    const key = localDayKey(day)
-    const ms = [...(days.get(key)?.values() ?? [])].reduce((sum, entry) => sum + entry.ms, 0)
+  for (const day of days) {
     const button = document.createElement('button')
     button.type = 'button'
-    button.textContent = String(date)
-    button.dataset.level = String(ms === 0 ? 0 : ms < 15 * 60000 ? 1 : ms < 30 * 60000 ? 2 : ms < 60 * 60000 ? 3 : 4)
-    button.title = historyDate.format(day) + '　' + readingDuration(ms)
+    button.textContent = String(day.date.getDate())
+    button.dataset.level = String(day.level)
+    button.title = historyDate.format(day.date) + '　' + readingDuration(day.ms)
     button.setAttribute('aria-label', button.title)
     button.setAttribute('aria-pressed', 'false')
     button.onclick = () => selectDay(day)
-    buttons.set(key, button)
-    if (key === selectedHistoryDay) selected = day
+    buttons.set(day.key, button)
+    if (day.key === selectedHistoryDay) selected = day
     cells.append(button)
   }
   historyCalendar.replaceChildren(cells)

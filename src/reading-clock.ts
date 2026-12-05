@@ -67,3 +67,54 @@ export function syncedRecord(previous: Record, merged: Record, live: string | un
   const restore = !opening || keep ? undefined : !visible ? 'later' : samePosition(visible, record.position) ? undefined : 'now'
   return { record, restore }
 }
+
+type CalendarBook = { id: string; name: string; sessions: readonly Session[] }
+type DailyReading = { name: string; ms: number }
+
+function localDayKey(day: Date) {
+  return [day.getFullYear(), day.getMonth() + 1, day.getDate()].join('-')
+}
+
+export function readingCalendar(
+  year: number, month: number, now: number, library: readonly CalendarBook[],
+  live?: { bookId: string; start: string },
+) {
+  const first = new Date(year, month, 1)
+  const nextMonth = new Date(year, month + 1, 1)
+  const dailyBooks = new Map<string, Map<string, DailyReading>>()
+  for (const book of library) {
+    for (const session of book.sessions) {
+      const start = Date.parse(session.start)
+      const running = book.id === live?.bookId && session.start === live.start
+      const sessionEnd = session.end ? Date.parse(session.end) : running && qualifiesForHistory(session, now) ? now : NaN
+      const end = Math.min(sessionEnd, now, nextMonth.getTime())
+      let cursor = Math.max(start, first.getTime())
+      while (cursor < end) {
+        const day = new Date(cursor)
+        const next = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
+        const key = localDayKey(day)
+        const books = dailyBooks.get(key) ?? new Map<string, DailyReading>()
+        const ms = (books.get(book.id)?.ms ?? 0) + (Math.min(next, end) - cursor)
+        books.set(book.id, { name: book.name, ms })
+        dailyBooks.set(key, books)
+        cursor = next
+      }
+    }
+  }
+
+  const days = []
+  for (let date = 1; ; date++) {
+    const day = new Date(year, month, date)
+    if (!(day < nextMonth)) break
+    const key = localDayKey(day)
+    const books = [...(dailyBooks.get(key)?.values() ?? [])]
+    const ms = books.reduce((sum, book) => sum + book.ms, 0)
+    const minutes = ms / 60000
+    const level = ms === 0 ? 0 : minutes < 15 ? 1 : minutes < 30 ? 2 : minutes < 60 ? 3 : 4
+    days.push({
+      date: day, key, ms, level,
+      booksByDuration: () => books.slice().sort((a, b) => b.ms - a.ms),
+    })
+  }
+  return { first, days }
+}
