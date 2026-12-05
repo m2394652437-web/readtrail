@@ -1,4 +1,5 @@
 import { renderMarkdown } from './ai-markdown.js'
+import { readAiReply } from './ai-reply-stream.js'
 import { readerPlatform } from './reader-platform.js'
 import { ReadingBlocks } from './reading-blocks.js'
 import { PdfView, renderPdfCover } from './pdf.js'
@@ -3677,18 +3678,8 @@ async function sendAi(content: string) {
       signal: controller.signal,
     })
     if (!response.ok || !response.body) throw new Error((await response.json().catch(() => null))?.error || 'AI 请求失败。')
-    let buffer = ''
-    read: for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-      const lines = (buffer + chunk).split('\n')
-      buffer = lines.pop()!
-      for (const line of lines) {
-        const data = line.match(/^data: ?(.*)/)?.[1].trim()
-        if (!data) continue
-        if (data === '[DONE]') break read
-        text += JSON.parse(data).choices?.[0]?.delta?.content ?? ''
-      }
-      reply.replaceChildren(renderMarkdown(text))
-    }
+    await readAiReply(response.body, content => { text += content },
+      () => reply.replaceChildren(renderMarkdown(text)))
     reply.replaceChildren(renderMarkdown(text))
   } catch (error) {
     if (!controller.signal.aborted) aiChatStatus.textContent = text ? '回答没有收完。' : error instanceof Error ? error.message : String(error)
