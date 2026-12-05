@@ -1,4 +1,5 @@
-import { bookDisplayName, bookFileName, createBookshelf } from './bookshelf.js'
+import { createReadingHistory } from './reading-history.js'
+import { bookFileName, createBookshelf } from './bookshelf.js'
 import { enablePanelResize } from './panel-resize.js'
 import { paintChoices } from './sidebar-choices.js'
 import { createAiReader } from './ai-reader.js'
@@ -8,9 +9,9 @@ import { PdfView } from './pdf.js'
 import type { Epub, Target } from './epub.js'
 import type { Block, Hit } from './document.js'
 
-import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, readingCalendar, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
+import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
 import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
-import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
+import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
@@ -49,15 +50,6 @@ const readingWidth = element<HTMLSelectElement>('reading-width')
 const readingFont = element<HTMLSelectElement>('reading-font')
 const underlineColor = element<HTMLInputElement>('underline-color')
 const notebookPanel = element<HTMLDetailsElement>('notebook')
-const history = element('history')
-const historyView = element('history-view')
-const historyCalendar = element('history-calendar')
-const historyYear = element<HTMLSelectElement>('history-year')
-const historyMonth = element<HTMLSelectElement>('history-month')
-let selectedHistoryDay: string | undefined
-const historySelect = element<HTMLButtonElement>('history-select')
-const historyDelete = element<HTMLButtonElement>('history-delete')
-const historyCancel = element<HTMLButtonElement>('history-cancel')
 const results = element('results')
 const status = element('status')
 const onComputer = !readerPlatform.android && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
@@ -153,7 +145,6 @@ let record: Record
 // The start of the session being read.
 let liveStart: string | undefined
 // Session starts and note ids, so a replaced record keeps the selection.
-let selectedHistory: Set<string> | undefined
 let selectedNotes: Set<string> | undefined
 const openNoteGroups = new Set<string>()
 let fontSize = readLocal('fontSize', 20)
@@ -266,160 +257,8 @@ function paintProgress() {
   })
 }
 
-const historyDate = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric', month: 'long', day: 'numeric',
-})
-const historyTime = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-})
-
-function historyTimeLabel(item: Session) {
-  const start = new Date(item.start)
-  const date = historyDate.format(start)
-  const startLabel = date + ' ' + historyTime.format(start)
-  if (!item.end) return startLabel + '　' + (item.start === liveStart ? '阅读中' : '结束时间缺失')
-
-  const end = new Date(item.end)
-  const endDate = historyDate.format(end)
-  const endTime = historyTime.format(end)
-  return startLabel + ' 至 ' + (endDate === date ? endTime : endDate + ' ' + endTime)
-}
-
-function paintHistory() {
-  paintChoices(history, record.sessions.slice().reverse(), selectedHistory, item => item.start,
-    historySelect, historyDelete, historyCancel, '暂无阅读记录', item => {
-      const row = document.createElement('p')
-      for (const label of [historyTimeLabel(item), positionLabel(item.from, '　') + ' → ' + positionLabel(item.to, '　')]) {
-        const line = document.createElement('span')
-        line.className = 'sidebar-preview'
-        line.textContent = line.title = label
-        row.append(line)
-      }
-      return row
-    })
-  if (notebookPanel.open && !historyView.hidden) paintHistoryCalendar()
-}
-
-function readingDuration(ms: number) {
-  if (ms === 0) return '0 分钟'
-  const minutes = Math.floor(ms / 60000)
-  if (minutes === 0) return '不足 1 分钟'
-  const hours = Math.floor(minutes / 60)
-  return hours ? hours + ' 小时 ' + minutes % 60 + ' 分钟' : minutes + ' 分钟'
-}
-
-function paintHistoryCalendar() {
-  const now = Date.now()
-  const today = new Date(now)
-  const monthLabel = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long' })
-  const selectedYear = historyYear.value
-  const selectedMonth = historyMonth.value || String(today.getMonth())
-  const months = Array.from({ length: 13 }, (_, index) =>
-    new Date(today.getFullYear(), today.getMonth() - index, 1))
-  const years = [...new Set(months.map(month => month.getFullYear()))]
-  if (historyYear.options[0]?.value !== String(years[0])) {
-    historyYear.replaceChildren(...years.map(year => new Option(year + '年', String(year))))
-    if (years.some(year => String(year) === selectedYear)) historyYear.value = selectedYear
-  }
-  const year = Number(historyYear.value)
-  const availableMonths = months.filter(month => month.getFullYear() === year).map(month => month.getMonth())
-  if (historyMonth.options[0]?.value !== String(availableMonths[0]) || historyMonth.length !== availableMonths.length) {
-    historyMonth.replaceChildren(...availableMonths.map(month => new Option(month + 1 + '月', String(month))))
-    if (availableMonths.some(month => String(month) === selectedMonth)) historyMonth.value = selectedMonth
-  }
-  const calendarBooks = bookshelf.books.map(({ id, name }) => ({
-    id, name,
-    sessions: id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + id, null)).sessions,
-  }))
-  const live = book && liveStart ? { bookId: book.id, start: liveStart } : undefined
-  const { first, days } = readingCalendar(year, Number(historyMonth.value), now, calendarBooks, live)
-  historyCalendar.setAttribute('aria-label', monthLabel.format(first) + '阅读日历')
-
-  const buttons = new Map<string, HTMLButtonElement>()
-  function selectDay(day: typeof days[number]) {
-    if (selectedHistoryDay) buttons.get(selectedHistoryDay)?.setAttribute('aria-pressed', 'false')
-    selectedHistoryDay = day.key
-    buttons.get(day.key)?.setAttribute('aria-pressed', 'true')
-    const books = day.booksByDuration()
-    element('history-day-title').textContent = historyDate.format(day.date)
-    element('history-day-total').textContent = books.length
-      ? '总时长 ' + readingDuration(day.ms)
-      : '当天没有阅读记录。'
-    element('history-day-books').replaceChildren(...books.map(entry => {
-      const row = document.createElement('li')
-      const title = document.createElement('span')
-      title.textContent = bookDisplayName(entry.name)
-      const duration = document.createElement('span')
-      duration.textContent = readingDuration(entry.ms)
-      row.append(title, duration)
-      return row
-    }))
-    element('history-day').hidden = false
-  }
-
-  const cells = document.createDocumentFragment()
-  let selected: typeof days[number] | undefined
-  for (const weekday of '日一二三四五六') {
-    const label = document.createElement('span')
-    label.textContent = weekday
-    cells.append(label)
-  }
-  for (let blank = 0; blank < first.getDay(); blank++) cells.append(document.createElement('span'))
-  for (const day of days) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.textContent = String(day.date.getDate())
-    button.dataset.level = String(day.level)
-    button.title = historyDate.format(day.date) + '　' + readingDuration(day.ms)
-    button.setAttribute('aria-label', button.title)
-    button.setAttribute('aria-pressed', 'false')
-    button.onclick = () => selectDay(day)
-    buttons.set(day.key, button)
-    if (day.key === selectedHistoryDay) selected = day
-    cells.append(button)
-  }
-  historyCalendar.replaceChildren(cells)
-  if (selected) selectDay(selected)
-  else element('history-day').hidden = true
-}
-
-historyYear.onchange = historyMonth.onchange = () => {
-  selectedHistoryDay = undefined
-  paintHistoryCalendar()
-}
-
-historySelect.onclick = () => {
-  element<HTMLDetailsElement>('history-sessions').open = true
-  selectedHistory = new Set()
-  paintHistory()
-  history.querySelector('button')?.focus()
-}
-historyCancel.onclick = () => {
-  selectedHistory = undefined
-  paintHistory()
-  historySelect.focus()
-}
-historyDelete.onclick = () => {
-  const selection = selectedHistory
-  if (!book || !selection?.size) return
-  const endsSession = Boolean(liveStart && selection.has(liveStart))
-  if (!window.confirm('删除所选的 ' + selection.size + ' 条阅读记录？' +
-    (endsSession ? '本次阅读也会结束。' : ''))) return
-  if (!commitRecord(removeSessions(record, selection))) return
-  if (endsSession) liveStart = undefined
-  selectedHistory = undefined
-  paintSidebar()
-  if (historySelect.disabled) recordViewSwitch.focus()
-  else historySelect.focus()
-}
-
 function paintSidebar() {
-  if (selectedHistory) {
-    for (const start of selectedHistory) {
-      if (!record.sessions.some(item => item.start === start)) selectedHistory.delete(start)
-    }
-  }
-  paintHistory()
+  readingHistory.paint()
   paintNotes()
 }
 
@@ -429,18 +268,30 @@ const notesSelect = element<HTMLButtonElement>('notes-select')
 const notesDelete = element<HTMLButtonElement>('notes-delete')
 const notesCancel = element<HTMLButtonElement>('notes-cancel')
 const notesTools = element('notes-tools')
-const historyTools = element('history-tools')
 const recordViewSwitch = element<HTMLButtonElement>('record-view-switch')
 
-notebookPanel.addEventListener('toggle', () => {
-  if (notebookPanel.open && !historyView.hidden) paintHistoryCalendar()
+const readingHistory = createReadingHistory({
+  notebookPanel, recordViewSwitch, positionLabel,
+  getSessions: () => record.sessions,
+  getCalendarBooks: () => bookshelf.books.map(({ id, name }) => ({
+    id, name,
+    sessions: id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + id, null)).sessions,
+  })),
+  getLiveSession: () => book && liveStart ? { bookId: book.id, start: liveStart } : undefined,
+  getLiveStart: () => liveStart,
+  hasBook: () => Boolean(book),
+  deleteSessions(selection, endsSession) {
+    if (!commitRecord(removeSessions(record, selection))) return false
+    if (endsSession) liveStart = undefined
+    return true
+  },
+  refreshSidebar: paintSidebar,
 })
 
 recordViewSwitch.onclick = () => {
-  const showHistory = historyView.hidden
+  const showHistory = readingHistory.hidden
   notes.hidden = notesTools.hidden = notesFilter.hidden = showHistory
-  historyView.hidden = historyTools.hidden = !showHistory
-  if (showHistory) paintHistoryCalendar()
+  readingHistory.show(showHistory)
   recordViewSwitch.textContent = showHistory ? '笔记与画线' : '阅读历程'
   recordViewSwitch.closest('.reading-sidebar-scroll')?.scrollTo(0, 0)
 }
@@ -1154,7 +1005,7 @@ async function openBook(id: string, refresh = false) {
   book = loaded
   returns.length = 0
   goBack.hidden = true
-  selectedHistory = undefined
+  readingHistory.resetSelection()
   prepareEpub(book)
   selectedNotes = undefined
   record = normalizeRecord(readLocal('record.' + id, null))
