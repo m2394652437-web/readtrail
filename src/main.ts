@@ -1,3 +1,4 @@
+import { createReaderSync } from './reader-sync.js'
 import { bookDisplayName, bookFileName, createBookshelf } from './bookshelf.js'
 import { enablePanelResize } from './panel-resize.js'
 import { paintChoices } from './sidebar-choices.js'
@@ -10,7 +11,7 @@ import type { Block, Hit } from './document.js'
 
 import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, readingCalendar, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
 import { addNote, editNote, lastUnderline, redrawnExcerpts, removeNotes, removeSessions, underlineMarks, underlinesIn, type Marks } from './notes.js'
-import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, mergeRecord, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type LastBook, type Note, type Position, type Record, type RemoteBook, type Session } from './sync.js'
+import { mergeRecord, normalizeRecord, type Book, type BookInfo, type Excerpt, type FreeNotePosition, type Note, type Position, type Record, type Session } from './sync.js'
 
 type EpubMarker = { offset: number; chapter: number; order: number } &
   ({ id: string } | { key: string; alt: string })
@@ -61,7 +62,6 @@ const historyCancel = element<HTMLButtonElement>('history-cancel')
 const results = element('results')
 const status = element('status')
 const onComputer = !readerPlatform.android && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
-const syncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const engine = new Worker('/document.js', { type: 'module' })
 let sequence = 0
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
@@ -141,12 +141,10 @@ function saveLocal(key: string, value: unknown) {
 
 const bookshelf = createBookshelf({
   readLocal, saveLocal, onComputer, currentBookId: () => book?.id, openBook, setBookshelf, showError,
-  loadBook, loadStoredBook, storeBook, savePdfCover, processDocument, queueUpload,
+  loadBook, loadStoredBook, storeBook, savePdfCover, processDocument,
+  queueUpload: stored => readerSync.queueUpload(stored),
   syncBeforeShelfDelete, prepareStoredBookDeletion, closeDeletedBook,
-  async removeRemoteCopy(id) {
-    await uploading
-    await deleteRemoteBook(id)
-  },
+  removeRemoteCopy: id => readerSync.removeRemoteCopy(id),
 })
 let book: Book | undefined
 let record: Record
@@ -196,7 +194,7 @@ async function syncBeforeShelfDelete(info: BookInfo) {
   // End the running session first so its end time reaches the computer.
   if (book?.id === info.id) endSession()
   try {
-    await syncRecord(info.id)
+    await readerSync.syncRecord(info.id)
   } catch (error) {
     throw new Error('同步阅读记录失败：' + (error instanceof Error ? error.message : String(error)))
   }
@@ -214,7 +212,7 @@ async function prepareStoredBookDeletion(id: string) {
 }
 
 function closeDeletedBook(info: BookInfo) {
-  if (readLast()?.id === info.id) saveLast(null)
+  if (readerSync.readLast()?.id === info.id) readerSync.saveLast(null)
   if (book?.id === info.id) {
     endSession()
     closeNoteEditor()
@@ -329,7 +327,7 @@ function paintHistoryCalendar() {
   }
   const calendarBooks = bookshelf.books.map(({ id, name }) => ({
     id, name,
-    sessions: id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + id, null)).sessions,
+    sessions: id === book?.id ? record.sessions : readRecord(id).sessions,
   }))
   const live = book && liveStart ? { bookId: book.id, start: liveStart } : undefined
   const { first, days } = readingCalendar(year, Number(historyMonth.value), now, calendarBooks, live)
@@ -548,32 +546,10 @@ notesDelete.onclick = () => {
   else notesSelect.focus()
 }
 
-function readLast(): LastBook | null {
-  const last = readLocal<LastBook | string | null>('lastBook', null)
-  return typeof last === 'string' ? { id: last, at: new Date(0).toISOString() } : last
-}
-
-function saveLast(id: string | null) {
-  saveLocal('lastBook', id && { id, at: new Date().toISOString() })
-}
-
 function saveRecord(next = record, sync = onComputer || readerPlatform.android) {
   if (!book) return
   const saved = saveLocal('record.' + book.id, storedRecord(next, liveStart, Date.now()))
-  if (saved && sync) {
-    const id = book.id
-    clearTimeout(syncTimers.get(id))
-    syncTimers.set(id, setTimeout(() => {
-      syncTimers.delete(id)
-      if (readerPlatform.android) {
-        void syncRecord(id).catch(() => {})
-        readerPlatform.syncLast()
-      } else {
-        void syncRecord(id).catch(showError)
-        void syncLast().catch(showError)
-      }
-    }, 3000))
-  }
+  if (saved && sync) readerSync.scheduleRecordSync(book.id)
   return saved
 }
 
@@ -584,14 +560,14 @@ function commitRecord(next: Record) {
   return true
 }
 
-async function syncRecord(id: string, fromOpen = false) {
-  const local = normalizeRecord(readLocal('record.' + id, null))
-  const remote = readerPlatform.android
-    ? normalizeRecord(await readerPlatform.exchangeRecord(local))
-    : await exchangeRecord(id, local)
+function readRecord(id: string) {
+  return normalizeRecord(readLocal('record.' + id, null))
+}
+
+function applyRemoteRecord(id: string, remote: Record, fromOpen: boolean) {
   // Merge again with the record as it is now, since reading went on during the request.
   if (book?.id !== id) {
-    saveLocal('record.' + id, mergeRecord(normalizeRecord(readLocal('record.' + id, null)), remote))
+    saveLocal('record.' + id, mergeRecord(readRecord(id), remote))
     return
   }
   const opening = openingFor(openingRecordView, id, fromOpen)
@@ -615,138 +591,12 @@ async function syncRecord(id: string, fromOpen = false) {
   paintSidebar()
 }
 
-async function syncLast() {
-  const remote = await exchangeLast(readLast())
-  saveLocal('lastBook', newerLast(readLast(), remote))
-}
-
-async function syncAll() {
-  if (onComputer) {
-    const remote = new Set((await listRemote()).map(item => item.id))
-    for (const info of bookshelf.books) {
-      const stored = !remote.has(info.id) && await loadBook(info.id)
-      if (stored) await uploadBook(stored)
-    }
-  }
-  for (const info of bookshelf.books) await syncRecord(info.id)
-  await syncLast()
-}
-
-const syncButton = element<HTMLButtonElement>('sync')
-const syncStatus = element('sync-status')
-const phoneConnection = element<HTMLDetailsElement>('phone-connection')
-const phonePairing = element('phone-pairing')
-
-phoneConnection.addEventListener('toggle', async () => {
-  if (!onComputer || !phoneConnection.open || phonePairing.dataset.loaded) return
-  phonePairing.textContent = '正在读取连接信息…'
-  try {
-    const response = await fetch('/api/phone-connection', { cache: 'no-store' })
-    if (!response.ok) throw new Error('无法读取连接信息，请重启 Reader 服务后重试。')
-    const { addresses, code } = await response.json() as { addresses: string[], code: string }
-    element('phone-addresses').replaceChildren(...addresses.map(address => {
-      const item = document.createElement('li')
-      item.textContent = address
-      return item
-    }))
-    phonePairing.textContent = (addresses.length ? '' : '未找到可用的网络地址。') + '配对码：' + code
-    phonePairing.dataset.loaded = 'true'
-  } catch (error) {
-    phonePairing.textContent = error instanceof Error ? error.message : String(error)
-  }
+const readerSync = createReaderSync({
+  onComputer, bookshelf, readLocal, saveLocal, readRecord, applyRemoteRecord,
+  currentReading: () => book && { id: book.id, positionAt: record.positionAt },
+  restoreReadingPosition: () => restorePosition(record.position),
+  loadBook, storeBook, openBook, showError,
 })
-const downloadButton = element<HTMLButtonElement>('download-books')
-let remoteBooks: RemoteBook[] = []
-
-function paintSyncStatus() {
-  const last = readLocal<string | null>('lastSync', null)
-  syncStatus.textContent = last ? '上次同步：' + new Date(last).toLocaleString() : '还没同步过'
-}
-
-// Books the phone lacks, or has an older copy of.
-function paintRemoteBooks() {
-  const shown = remoteBooks.filter(remote => {
-    const local = bookshelf.books.find(info => info.id === remote.id)
-    return !local || (local.updated ?? '') < remote.updated
-  })
-  element('remote-books').replaceChildren(...shown.map(remote => {
-    const label = document.createElement('label')
-    const box = document.createElement('input')
-    box.type = 'checkbox'
-    box.value = remote.id
-    box.onchange = () => {
-      downloadButton.disabled = !element('remote-books').querySelector('input:checked')
-    }
-    label.append(box, remote.name + (bookshelf.books.some(info => info.id === remote.id) ? '（电脑上有新版本）' : ''))
-    return label
-  }))
-  element('remote-library').hidden = !shown.length
-  downloadButton.disabled = true
-}
-
-async function syncPhone() {
-  syncButton.disabled = true
-  syncStatus.textContent = '正在同步…'
-  try {
-    const before = book && record.positionAt
-    try {
-      await syncAll()
-    } catch (error) {
-      if (!(error instanceof SyncError) || error.message !== '配对码不对。') throw error
-      const code = window.prompt('输入电脑「阅读设置 → 手机连接」里的配对码')?.trim()
-      if (!code) throw error
-      saveLocal('syncCode', code)
-      await syncAll()
-    }
-    remoteBooks = (await listRemote()).map(info => ({ ...info, name: bookFileName(info.name) }))
-    saveLocal('lastSync', new Date().toISOString())
-    paintSyncStatus()
-    paintRemoteBooks()
-    // A manual sync means "take me to where I last read", on whichever device that was.
-    const last = readLast()
-    if (last && last.id !== book?.id) await openBook(last.id)
-    else if (book && record.positionAt !== before) restorePosition(record.position)
-  } catch (error) {
-    syncStatus.textContent = error instanceof Error ? error.message : String(error)
-  } finally {
-    syncButton.disabled = false
-  }
-}
-
-syncButton.onclick = () => void syncPhone()
-downloadButton.onclick = async () => {
-  if (bookshelf.busy) return
-  const ids = Array.from(element('remote-books').querySelectorAll<HTMLInputElement>('input:checked'), box => box.value)
-  downloadButton.disabled = syncButton.disabled = true
-  bookshelf.setLibraryBusy(true)
-  let failed = 0
-  for (const [index, id] of ids.entries()) {
-    syncStatus.textContent = '正在下载 ' + (index + 1) + ' / ' + ids.length + '…'
-    try {
-      const remote = remoteBooks.find(item => item.id === id)!
-      const downloaded = await downloadBook(id)
-      await storeBook({ ...downloaded, name: bookFileName(downloaded.name) })
-      const entry = { id, name: remote.name, updated: remote.updated }
-      if (!bookshelf.receiveBook(entry)) throw new Error('无法保存书架')
-      await syncRecord(id)
-      if (book?.id === id) await openBook(id, true)
-    } catch {
-      failed++
-    }
-  }
-  syncStatus.textContent = failed ? '有 ' + failed + ' 本没下载成功。' : '已下载 ' + ids.length + ' 本。'
-  syncButton.disabled = false
-  bookshelf.setLibraryBusy(false)
-  bookshelf.paintLibrary()
-  paintRemoteBooks()
-  const last = readLast()
-  if (last && last.id !== book?.id) await openBook(last.id).catch(showError)
-}
-// One upload at a time, so importing a folder does not hold every encoded book in memory at once.
-let uploading = Promise.resolve()
-function queueUpload(stored: Book) {
-  if (onComputer) uploading = uploading.then(() => uploadBook(stored)).then(() => {}, showError)
-}
 
 function currentPosition(top = content.getBoundingClientRect().top + content.clientTop): Position {
   if (book?.pdf) return { block: (pdfView?.page ?? 1) - 1, offset: 0 }
@@ -773,7 +623,7 @@ function checkpoint(trackMove = true) {
   const placed = placePosition(record, currentPosition(), liveStart, trackMove ? new Date().toISOString() : undefined)
   if (placed.moved) {
     if (openingRecordView?.id === book.id) openingRecordView.moved = true
-    saveLast(book.id)
+    readerSync.saveLast(book.id)
   }
   record = placed.record
   saveRecord()
@@ -1157,9 +1007,9 @@ async function openBook(id: string, refresh = false) {
   selectedHistory = undefined
   prepareEpub(book)
   selectedNotes = undefined
-  record = normalizeRecord(readLocal('record.' + id, null))
+  record = readRecord(id)
   rebuildUnderlines()
-  if (readLast()?.id !== id) saveLast(id)
+  if (readerSync.readLast()?.id !== id) readerSync.saveLast(id)
   resetSelectionMenu()
   renderedHit = undefined
   results.replaceChildren()
@@ -1189,7 +1039,7 @@ async function openBook(id: string, refresh = false) {
     const opening = openingRecordView = {
       id, position: hidden ? record.position : currentPosition(), pending: true, moved: false, needsRestore: hidden,
     }
-    void syncRecord(id, true).catch(() => {}).finally(() => { opening.pending = false })
+    void readerSync.syncRecord(id, true).catch(() => {}).finally(() => { opening.pending = false })
   }
   return true
 }
@@ -1878,7 +1728,7 @@ libraryButton.onclick = () => {
   if (readerPlatform.android) {
     leavingAndroidReader = true
     endSession()
-    if (book) clearTimeout(syncTimers.get(book.id))
+    if (book) readerSync.cancelScheduledSync(book.id)
     readerPlatform.close()
   } else setBookshelf(bookshelves[0].hidden)
 }
@@ -2093,18 +1943,18 @@ document.addEventListener('click', event => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) checkpoint()
   else if (onComputer && book) void catchUp(book.id).catch(showError)
-  else if (readerPlatform.android && book) void syncRecord(book.id, true).catch(() => {})
+  else if (readerPlatform.android && book) void readerSync.syncRecord(book.id, true).catch(() => {})
 })
 
 // Back at the computer: pick up what the phone read meanwhile, before a scroll here stamps an old position as new.
 async function catchUp(id: string) {
   const before = record.positionAt
   const revision = openRevision
-  await syncRecord(id)
-  await syncLast()
+  await readerSync.syncRecord(id)
+  await readerSync.syncLast()
   // The user opened another book meanwhile; their choice wins.
   if (revision !== openRevision) return
-  const last = readLast()
+  const last = readerSync.readLast()
   if (last && last.id !== book?.id) await openBook(last.id)
   else if (book?.id === id && record.positionAt !== before) restorePosition(record.position)
 }
@@ -2153,8 +2003,8 @@ if (readerPlatform.android) {
     if (leavingAndroidReader) return
     endSession()
     if (book) {
-      clearTimeout(syncTimers.get(book.id))
-      void syncRecord(book.id).catch(() => {})
+      readerSync.cancelScheduledSync(book.id)
+      void readerSync.syncRecord(book.id).catch(() => {})
     }
     readerPlatform.syncLast()
   })
@@ -2170,7 +2020,7 @@ if (readerPlatform.android) {
 } else {
   element('sync-bar').hidden = false
   bookshelf.hideImportControls()
-  paintSyncStatus()
+  readerSync.paintSyncStatus()
 }
 
 if (!readerPlatform.android) navigator.serviceWorker?.register('/sw.js').catch(() => {})
@@ -2183,10 +2033,10 @@ void (async () => {
     readerPlatform.ready()
     return
   }
-  if (onComputer) await syncLast().catch(showError)
-  const last = readLast()
+  if (onComputer) await readerSync.syncLast().catch(showError)
+  const last = readerSync.readLast()
   if (last) await openBook(last.id).catch(showError)
-  if (onComputer) await syncAll().catch(showError)
+  if (onComputer) await readerSync.syncAll().catch(showError)
 })().catch(error => {
   if (readerPlatform.android) readerPlatform.failed()
   else showError(error)
