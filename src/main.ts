@@ -1318,10 +1318,12 @@ function paintHistoryCalendar() {
   historyCalendar.setAttribute('aria-label', monthLabel.format(first) + '阅读日历')
   const days = new Map<string, Map<string, { name: string, ms: number }>>()
   for (const info of library) {
-    const sessions = info.id === book?.id ? record.sessions : normalizeRecord(readLocal('record.' + info.id, null)).sessions
+    const currentBook = info.id === book?.id
+    const sessions = currentBook ? record.sessions : normalizeRecord(readLocal('record.' + info.id, null)).sessions
     for (const item of sessions) {
       const start = Date.parse(item.start)
-      const sessionEnd = item.end ? Date.parse(item.end) : item.start === liveStart && qualifiesForHistory(item, now) ? now : NaN
+      const running = currentBook && item.start === liveStart
+      const sessionEnd = item.end ? Date.parse(item.end) : running && qualifiesForHistory(item, now) ? now : NaN
       const end = Math.min(sessionEnd, now, nextMonth.getTime())
       let cursor = Math.max(start, first.getTime())
       while (cursor < end) {
