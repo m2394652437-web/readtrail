@@ -29,6 +29,10 @@ final class Store {
         return new File(dir, "books/" + id);
     }
 
+    File pdf(String id) {
+        return new File(assets(id), "document.pdf");
+    }
+
     File record(String id) {
         return new File(dir, "records/" + id + ".json");
     }
@@ -44,6 +48,20 @@ final class Store {
 
     void saveLibrary(JSONArray library) throws IOException {
         write(new File(dir, "library.json"), library.toString());
+    }
+
+    ShelfLayout shelfLayout() {
+        try {
+            return new ShelfLayout(new JSONObject(read(new File(dir, "shelf.json"))));
+        } catch (IOException | JSONException missing) {
+            ShelfLayout layout = new ShelfLayout(new JSONObject());
+            layout.migrateOrder(library());
+            return layout;
+        }
+    }
+
+    void saveShelfLayout(ShelfLayout layout) throws IOException {
+        write(new File(dir, "shelf.json"), layout.data.toString());
     }
 
     JSONObject readRecord(String id) {
@@ -66,6 +84,30 @@ final class Store {
         }
     }
 
+    File vocab() {
+        return new File(dir, "vocab.json");
+    }
+
+    JSONObject readVocab() {
+        try {
+            return Vocab.normalize(new JSONObject(read(vocab())));
+        } catch (IOException | JSONException missing) {
+            return Vocab.empty();
+        }
+    }
+
+    void saveVocab(JSONObject vocab) throws IOException {
+        synchronized (Store.class) {
+            write(vocab(), Vocab.normalize(vocab).toString());
+        }
+    }
+
+    void mergeVocab(JSONObject remote) throws IOException {
+        synchronized (Store.class) {
+            saveVocab(Vocab.merge(readVocab(), remote));
+        }
+    }
+
     JSONObject last() {
         try {
             return new JSONObject(prefs.getString("last", ""));
@@ -75,7 +117,9 @@ final class Store {
     }
 
     void saveLast(JSONObject last) {
-        prefs.edit().putString("last", last == null ? "" : last.toString()).apply();
+        synchronized (Store.class) {
+            prefs.edit().putString("last", last == null ? "" : last.toString()).apply();
+        }
     }
 
     static String read(File file) throws IOException {

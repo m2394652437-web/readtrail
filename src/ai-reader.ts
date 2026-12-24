@@ -117,17 +117,27 @@ export function createAiReader({
   }
 
   const codexLoginButton = element<HTMLButtonElement>('ai-codex-login')
+  const codexAccount = element('ai-codex-account')
   const codexVerifyLink = element<HTMLAnchorElement>('ai-codex-verify')
   const codexLoginStatus = element('ai-codex-login-status')
+
+  async function loadCodexAccount() {
+    try {
+      const { signedIn, email } = await (await aiRequest('codex-status', { cache: 'no-store' })).json()
+      codexLoginButton.textContent = signedIn ? '切换账号' : '登录 ChatGPT'
+      codexAccount.textContent = signedIn
+        ? email ? '当前账号：' + email : '已登录 ChatGPT，邮箱不可用。'
+        : '尚未登录 ChatGPT。'
+    } catch {
+      codexAccount.textContent = '无法读取 ChatGPT 登录状态。'
+    }
+  }
 
   async function refreshCodexLoginButton() {
     if (codexLoginButton.disabled) return
     codexLoginButton.disabled = true
     try {
-      const { signedIn } = await (await aiRequest('codex-status', { cache: 'no-store' })).json()
-      codexLoginButton.textContent = signedIn ? '切换账号' : '登录 ChatGPT'
-    } catch {
-      // The sign-in action remains available if the status check fails.
+      await loadCodexAccount()
     } finally {
       codexLoginButton.disabled = false
     }
@@ -151,6 +161,7 @@ export function createAiReader({
       if (state.status !== 'complete') throw new Error(state.error || '设备授权已结束，请重试。')
       codexLoginButton.textContent = '切换账号'
       codexLoginStatus.textContent = ''
+      await loadCodexAccount()
     } catch (error) {
       codexLoginStatus.textContent = error instanceof Error ? error.message : String(error)
     } finally {
@@ -219,9 +230,10 @@ export function createAiReader({
     }
   }
 
-  type AiAction = 'ask' | 'translate'
+  const actionTitles = { ask: '询问', translate: '翻译', polish: '中文润色 · 原文对照' }
+  type AiAction = keyof typeof actionTitles
   type AiChat = {
-    action: AiAction, excerpt: Excerpt, book: string, chapter: string,
+    action: AiAction, text: string, polished?: string, excerpt?: Excerpt, book: string, chapter: string,
     messages: { role: 'user' | 'assistant', content: string }[],
   }
   const aiChatPanel = element<HTMLDetailsElement>('ai-chat')
@@ -236,6 +248,8 @@ export function createAiReader({
 
   function endAiChat() {
     aiController?.abort()
+    aiController = undefined
+    aiChatSend.textContent = '发送'
     aiChat = undefined
     aiChatMessages.replaceChildren()
     aiChatInput.value = aiChatStatus.textContent = ''
@@ -244,21 +258,27 @@ export function createAiReader({
     aiChatPanel.hidden = true
   }
 
-  function startAiChat(action: AiAction) {
+  function startAiChat(action: AiAction, bookName: string, text: string, chapter: string, excerpt?: Excerpt) {
+    if (!onComputer) return
+    if (!aiConfigured) return openAiSettings('先配置并保存 AI 设置。')
+    endAiChat()
+    aiChat = { action, text, excerpt, book: bookName.replace(/\.[^.]+$/, ''), chapter, messages: [] }
+    aiChatSave.hidden = !excerpt
+    aiChatSave.textContent = action === 'polish' ? '保存润色稿' : '存为笔记'
+    element('ai-chat-head').textContent = actionTitles[action]
+    element('ai-chat-excerpt').textContent = text
+    aiChatPanel.hidden = false
+    aiChatPanel.open = true
+    if (action !== 'ask') void sendAi('')
+    else aiChatInput.focus()
+  }
+
+  function startTextChat(action: AiAction) {
     const selection = currentSelection()
     if (!selection) return
     const { excerpt, bookName } = selection
     selectionActions.hidePopover()
-    if (!aiConfigured) return openAiSettings('先填好 AI 地址和模型名。')
-    if (aiChat && !confirm('结束当前对话？')) return
-    endAiChat()
-    aiChat = { action, excerpt, book: bookName.replace(/\.[^.]+$/, ''), chapter: noteGroup(excerpt.start), messages: [] }
-    element('ai-chat-head').textContent = action === 'ask' ? '询问' : '翻译'
-    element('ai-chat-excerpt').textContent = excerpt.text
-    aiChatPanel.hidden = false
-    aiChatPanel.open = true
-    if (action === 'translate') void sendAi('')
-    else aiChatInput.focus()
+    startAiChat(action, bookName, excerpt.text, noteGroup(excerpt.start), excerpt)
   }
 
   async function sendAi(content: string) {
@@ -272,30 +292,44 @@ export function createAiReader({
     if (content) aiChatMessages.append(asked)
     const reply = document.createElement('div')
     reply.className = 'ai-reply'
+    const polishing = chat.action === 'polish'
+    if (polishing) {
+      reply.classList.add('ai-polish')
+      aiChatSave.disabled = true
+    }
     aiChatMessages.append(reply)
     aiChatInput.value = aiChatStatus.textContent = ''
     aiChatSend.textContent = '停止'
     let text = ''
+    const renderReply = () => {
+      if (polishing) reply.textContent = text
+      else reply.replaceChildren(renderMarkdown(text))
+    }
     try {
       const response = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: chat.action, book: chat.book, chapter: chat.chapter, excerpt: chat.excerpt.text, messages: chat.messages }),
+        body: JSON.stringify({ action: chat.action, book: chat.book, chapter: chat.chapter, excerpt: chat.text, messages: chat.messages }),
         signal: controller.signal,
       })
       if (!response.ok || !response.body) throw new Error((await response.json().catch(() => null))?.error || 'AI 请求失败。')
-      await readAiReply(response.body, content => { text += content },
-        () => reply.replaceChildren(renderMarkdown(text)))
-      reply.replaceChildren(renderMarkdown(text))
+      await readAiReply(response.body, content => { text += content }, renderReply)
+      renderReply()
+      if (polishing && text.trim() && aiChat === chat && !controller.signal.aborted) {
+        chat.polished = text.trim()
+      }
     } catch (error) {
-      if (!controller.signal.aborted) aiChatStatus.textContent = text ? '回答没有收完。' : error instanceof Error ? error.message : String(error)
+      if (aiChat === chat && !controller.signal.aborted) aiChatStatus.textContent = text ? '回答没有收完。' : error instanceof Error ? error.message : String(error)
+      if (polishing) text = ''
     } finally {
       if (aiController === controller) {
+        if (polishing) aiChatSave.disabled = !chat.polished
         aiController = undefined
         aiChatSend.textContent = '发送'
       }
     }
     if (aiChat !== chat) return
+    if (polishing && (controller.signal.aborted || !text.trim())) text = ''
     if (text) chat.messages.push({ role: 'assistant', content: text })
     else {
       // Drop the unanswered question so sending again does not repeat it.
@@ -312,8 +346,8 @@ export function createAiReader({
     if (aiController) return aiController.abort()
     const content = aiChatInput.value.trim()
     if (content) void sendAi(content)
-    // A failed translation has no question to type, so 发送 on an empty box retries it.
-    else if (aiChat?.action === 'translate' && !aiChat.messages.length) void sendAi('')
+    // A failed automatic request has no question to type, so 发送 on an empty box retries it.
+    else if (aiChat && aiChat.action !== 'ask' && !aiChat.messages.length) void sendAi('')
   }
 
   aiChatInput.onkeydown = event => {
@@ -323,6 +357,7 @@ export function createAiReader({
   }
 
   document.addEventListener('selectionchange', () => {
+    if (aiChat?.action === 'polish') return
     const selection = getSelection()
     const range = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined
     const container = range?.commonAncestorContainer
@@ -331,16 +366,19 @@ export function createAiReader({
   })
 
   aiChatSave.onclick = () => {
-    const text = getSelection()?.toString().trim()
-    if (!aiChat || !text) return
-    if (createNote({ text, at: aiChat.excerpt.start, excerpt: aiChat.excerpt })) aiChatStatus.textContent = '已存为笔记。'
+    const text = aiChat?.action === 'polish' ? aiChat.polished : getSelection()?.toString().trim()
+    const excerpt = aiChat?.excerpt
+    if (!excerpt || !text) return
+    if (createNote({ text, at: excerpt.start, excerpt })) aiChatStatus.textContent = '已存为笔记。'
   }
 
   element('ai-chat-end').onclick = endAiChat
   const askAction = element('selection-ask')
+  const polishAction = element('selection-polish')
+  polishAction.onclick = () => startTextChat('polish')
   const translateAction = element('selection-translate')
-  askAction.onclick = () => startAiChat('ask')
-  translateAction.onclick = () => startAiChat('translate')
+  askAction.onclick = () => startTextChat('ask')
+  translateAction.onclick = () => startTextChat('translate')
 
   if (onComputer) {
     aiSettings.hidden = false
@@ -349,8 +387,9 @@ export function createAiReader({
 
   return {
     endChat: endAiChat,
+    startChat: startAiChat,
     showSelectionActions(onSelection: boolean) {
-      askAction.hidden = translateAction.hidden = !onComputer || !onSelection
+      askAction.hidden = polishAction.hidden = translateAction.hidden = !onComputer || !onSelection
     },
   }
 }

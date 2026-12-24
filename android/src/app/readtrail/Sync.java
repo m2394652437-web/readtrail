@@ -37,28 +37,39 @@ final class Sync {
         this.store = store;
     }
 
-    private String call(String path, String method, String body) throws Failure {
-        String server = store.prefs.getString("server", "");
+    private HttpURLConnection connect(String path, String method, String body) throws Failure {
+        return connect(path, method, body, store.prefs.getString("server", ""), store.prefs.getString("code", ""));
+    }
+
+    private HttpURLConnection connect(String path, String method, String body, String server, String code) throws Failure {
         if (server.isEmpty()) throw new Failure(CONNECT, "还没填电脑的地址。");
-        HttpURLConnection connection;
-        int status;
+        HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL("http://" + server + path).openConnection();
             connection.setConnectTimeout(5000);
             connection.setReadTimeout(60000);
             connection.setRequestMethod(method);
-            connection.setRequestProperty("X-Reader-Code", store.prefs.getString("code", ""));
+            connection.setRequestProperty("X-Reader-Code", code);
             if (body != null) {
                 connection.setDoOutput(true);
                 try (OutputStream out = connection.getOutputStream()) {
                     out.write(body.getBytes(StandardCharsets.UTF_8));
                 }
             }
-            status = connection.getResponseCode();
+            return connection;
         } catch (IOException | IllegalArgumentException offline) {
+            if (connection != null) connection.disconnect();
             throw new Failure(CONNECT, "连不上电脑。请确认手机和电脑连着同一个 Wi-Fi，电脑上的阅迹开着。");
         }
+    }
+
+    private String call(String path, String method, String body) throws Failure {
+        return readResponse(connect(path, method, body));
+    }
+
+    private String readResponse(HttpURLConnection connection) throws Failure {
         try {
+            int status = connection.getResponseCode();
             if (status == 401) throw new Failure(CODE, "配对码不对。");
             InputStream in = status < 400 ? connection.getInputStream() : connection.getErrorStream();
             String text = in == null ? "" : readAll(in);
@@ -96,11 +107,44 @@ final class Sync {
 
     // [{id, name, updated}] on the computer.
     List<JSONObject> remoteBooks() throws Failure {
+        return parseRemoteBooks(call("/api/library", "GET", null));
+    }
+
+    List<JSONObject> remoteBooks(String server, String code) throws Failure {
+        HttpURLConnection connection = connect("/api/library", "GET", null, server, code);
+        connection.setInstanceFollowRedirects(false);
+        return parseRemoteBooks(readResponse(connection));
+    }
+
+    private List<JSONObject> parseRemoteBooks(String response) throws Failure {
         try {
-            return Records.objects(new JSONObject(call("/api/library", "GET", null)).getJSONArray("books"));
+            return Records.objects(new JSONObject(response).getJSONArray("books"));
         } catch (JSONException broken) {
             throw new Failure(OTHER, "电脑发来的书架看不懂。");
         }
+    }
+
+    // Snapshot after pending saves, then merge the response with the latest local record on WORK.
+    void syncReading(String id, boolean includeLast, java.util.function.Consumer<JSONObject> onMerged) {
+        Ui.WORK.execute(() -> {
+            JSONObject local = store.readRecord(id);
+            Ui.READER_SYNC.execute(() -> {
+                try {
+                    JSONObject remote = exchangeRecord(id, local);
+                    Ui.WORK.execute(() -> {
+                        if (!store.book(id).isFile()) return;
+                        try {
+                            store.mergeRecord(id, remote);
+                            if (onMerged != null) {
+                                JSONObject merged = store.readRecord(id);
+                                Ui.MAIN.post(() -> onMerged.accept(merged));
+                            }
+                        } catch (IOException ignored) {}
+                    });
+                    if (includeLast) syncLast();
+                } catch (Failure offline) {}
+            });
+        });
     }
 
     void syncRecord(String id) throws Failure, IOException {
@@ -125,7 +169,55 @@ final class Sync {
         } catch (JSONException broken) {
             throw new Failure(OTHER, "电脑发来的记录看不懂。");
         }
-        store.saveLast(Records.newerLast(store.last(), remote));
+        synchronized (Store.class) {
+            store.saveLast(Records.newerLast(store.last(), remote));
+        }
+    }
+
+    void syncShelf() throws Failure, IOException {
+        try {
+            ShelfLayout local = store.shelfLayout();
+            JSONObject merged = new JSONObject(call("/api/shelf", "POST", local.exchangeData().toString()));
+            store.saveShelfLayout(local.receive(merged));
+        } catch (JSONException badResponse) {
+            throw new Failure(OTHER, "电脑返回的书架数据无效。");
+        }
+    }
+
+    // Keep network waits off WORK, where the reader opens books and saves edits.
+    void syncVocabAsync(java.util.function.Consumer<JSONObject> onComplete) {
+        Ui.READER_SYNC.execute(() -> {
+            try {
+                JSONObject remote = exchangeVocab();
+                Ui.WORK.execute(() -> {
+                    try {
+                        store.mergeVocab(remote);
+                        if (onComplete != null) {
+                            JSONObject current = store.readVocab();
+                            Ui.MAIN.post(() -> onComplete.accept(current));
+                        }
+                    } catch (IOException failure) {
+                        if (onComplete != null) Ui.MAIN.post(() -> onComplete.accept(null));
+                    }
+                });
+            } catch (Failure offline) {
+                if (onComplete != null) Ui.MAIN.post(() -> onComplete.accept(null));
+            }
+        });
+    }
+
+    void syncVocab() throws Failure, IOException {
+        store.mergeVocab(exchangeVocab());
+    }
+
+    private JSONObject exchangeVocab() throws Failure {
+        try {
+            JSONObject local = store.readVocab();
+            JSONObject merged = new JSONObject(call("/api/vocab", "POST", local.toString()));
+            return merged;
+        } catch (JSONException badResponse) {
+            throw new Failure(OTHER, "电脑返回的单词本数据无效。");
+        }
     }
 
     void syncAll() throws Failure, IOException {
@@ -170,15 +262,64 @@ final class Sync {
         return -1;
     }
 
-    // shortcut: the whole download sits in memory once while it is split; stream it if large books run out of memory.
+    private JSONObject downloadPdf(JSONObject remote, String id) throws Failure, IOException {
+        HttpURLConnection connection = connect("/api/books/" + encode(id) + "?format=pdf", "GET", null);
+        File target = store.pdf(id);
+        File temporary = new File(target.getPath() + ".tmp");
+        try {
+            int status = connection.getResponseCode();
+            if (status == 401) throw new Failure(CODE, "配对码不对。");
+            if (status == 404) throw new Failure(OTHER, "电脑上没有这本 PDF。");
+            if (status != 200) throw new Failure(OTHER, "电脑返回了下载错误（" + status + "）。");
+            if (!"application/pdf".equals(connection.getContentType())) {
+                throw new Failure(OTHER, "请重启电脑上的阅迹服务后再试。");
+            }
+            long expected = connection.getContentLengthLong();
+            target.getParentFile().mkdirs();
+            try (InputStream in = connection.getInputStream();
+                 FileOutputStream out = new FileOutputStream(temporary)) {
+                byte[] buffer = new byte[64 * 1024];
+                int header = 0;
+                while (header < 1024) {
+                    int count = in.read(buffer, header, 1024 - header);
+                    if (count < 0) break;
+                    header += count;
+                }
+                if (!new String(buffer, 0, header, StandardCharsets.US_ASCII).contains("%PDF-")) {
+                    throw new Failure(OTHER, "电脑返回的文件不是有效的 PDF。");
+                }
+                out.write(buffer, 0, header);
+                long received = header;
+                for (int count; (count = in.read(buffer)) != -1;) {
+                    out.write(buffer, 0, count);
+                    received += count;
+                }
+                if (expected >= 0 && received != expected) throw new Failure(CONNECT, "PDF 下载中断，请再试一次。");
+                out.getFD().sync();
+            }
+            if (!temporary.renameTo(target)) throw new IOException("Could not save the downloaded PDF");
+            JSONObject book = new JSONObject();
+            Records.put(book, "id", id);
+            Records.put(book, "name", remote.optString("name"));
+            Records.put(book, "blocks", new JSONArray());
+            return book;
+        } finally {
+            connection.disconnect();
+            temporary.delete();
+        }
+    }
+
     void download(JSONObject remote) throws Failure, IOException {
         String id = remote.optString("id");
         JSONObject book;
         try {
-            book = new JSONObject(call("/api/books/" + encode(id), "GET", null));
+            if (!id.matches("[A-Za-z0-9_-]+")) throw new JSONException("Invalid book ID");
+            boolean pdf = id.startsWith("pdf-");
+            book = pdf ? downloadPdf(remote, id) : new JSONObject(call("/api/books/" + encode(id), "GET", null));
+            if (!id.equals(book.optString("id"))) throw new JSONException("Unexpected book ID");
             JSONObject epub = book.optJSONObject("epub");
             File assets = store.assets(id);
-            Store.remove(assets);
+            if (!pdf) Store.remove(assets);
             if (epub != null) {
                 JSONArray list = epub.optJSONArray("assets");
                 List<JSONArray> kept = new ArrayList<>();

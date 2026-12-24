@@ -98,14 +98,14 @@ test('shelfDrop: nothing under the pointer', () => {
   assert.equal(shelfDrop(2, undefined, 0), undefined)
 })
 
-test('shelfDrop: a folder takes the drop in its middle half', () => {
-  for (const x of [25, 50, 75]) assert.equal(shelfDrop(2, at(0, true), x), 'into')
-  for (const x of [425, 475]) assert.equal(shelfDrop(2, at(4, true), x), 'into')
+test('shelfDrop: a folder takes the drop across its central 60 percent', () => {
+  for (const x of [20, 50, 80]) assert.equal(shelfDrop(2, at(0, true), x), 'into')
+  for (const x of [420, 480]) assert.equal(shelfDrop(2, at(4, true), x), 'into')
 })
 
 test('shelfDrop: a folder\'s edges place the tile beside it', () => {
-  assert.equal(shelfDrop(2, at(0, true), 10), 'before')
-  assert.equal(shelfDrop(2, at(0, true), 90), 'after')
+  assert.equal(shelfDrop(2, at(0, true), 19), 'before')
+  assert.equal(shelfDrop(2, at(0, true), 81), 'after')
   assert.equal(shelfDrop(2, at(4, true), 410), 'before')
   assert.equal(shelfDrop(2, at(4, true), 490), 'after')
 })
@@ -132,16 +132,23 @@ test('folderPile follows the grid order, folders first, saved order wins', () =>
   const shelf = [g('top'), g('sub', 'top')]
   const books = [book('1', 'top'), book('2', 'top'), book('3', 'top'), book('s1', 'sub')]
   assert.deepEqual(folderPile(shelf, books, {}, shelf[0]),
-    [{ bookId: 's1', bundle: true }, { bookId: '1', bundle: false }, { bookId: '2', bundle: false }])
+    [{ bookId: 's1', bundle: true }, { bookId: '1', bundle: false }, { bookId: '2', bundle: false }, { bookId: '3', bundle: false }])
   assert.deepEqual(folderPile(shelf, books, { top: ['book:3', 'group:sub'] }, shelf[0]),
-    [{ bookId: '3', bundle: false }, { bookId: 's1', bundle: true }, { bookId: '1', bundle: false }])
+    [{ bookId: '3', bundle: false }, { bookId: 's1', bundle: true }, { bookId: '1', bundle: false }, { bookId: '2', bundle: false }])
 })
 
-test('folderPile pads to three layers, and is empty for an empty folder', () => {
+test('folderPile shows only the layers present in the folder', () => {
   const shelf = [g('top')]
   assert.deepEqual(folderPile(shelf, [book('1', 'top')], {}, shelf[0]),
-    [{ bookId: '1', bundle: false }, { bundle: false }, { bundle: false }])
+    [{ bookId: '1', bundle: false }])
   assert.deepEqual(folderPile(shelf, [], {}, shelf[0]), [])
+})
+
+test('the root pile follows the saved root order and includes books with missing folders', () => {
+  const shelf = [g('top')]
+  const books = [book('root'), book('orphan', 'missing'), book('nested', 'top')]
+  assert.deepEqual(folderPile(shelf, books, {}, undefined, ['book:orphan', 'group:top']),
+    [{ bookId: 'orphan', bundle: false }, { bookId: 'nested', bundle: true }, { bookId: 'root', bundle: false }])
 })
 
 test('folderPile finds a bundle cover deeper down, in that folder\'s order', () => {
@@ -153,11 +160,11 @@ test('folderPile finds a bundle cover deeper down, in that folder\'s order', () 
 test('folderPile bundles an empty subfolder with a blank cover', () => {
   const shelf = [g('top'), g('sub', 'top'), g('deep', 'sub')]
   assert.deepEqual(folderPile(shelf, [], {}, shelf[0]),
-    [{ bundle: true }, { bundle: false }, { bundle: false }])
+    [{ bundle: true }])
 })
 
 test('folderPile stops at a folder loop', () => {
   // damaged data: top and y are each other's parent
   const shelf = [g('top', 'y'), g('y', 'top')]
-  assert.deepEqual(folderPile(shelf, [], {}, shelf[0]), [{ bundle: true }, { bundle: false }, { bundle: false }])
+  assert.deepEqual(folderPile(shelf, [], {}, shelf[0]), [{ bundle: true }])
 })

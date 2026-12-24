@@ -1,12 +1,17 @@
 import { bookFileName } from './bookshelf.js'
 import { readerPlatform } from './reader-platform.js'
-import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, listRemote, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type LastBook, type Record, type RemoteBook } from './sync.js'
+import { deleteRemoteBook, downloadBook, exchangeLast, exchangeRecord, exchangeShelfLayout, listRemote, listRemoteCatalog, newerLast, normalizeRecord, SyncError, uploadBook, type Book, type BookInfo, type LastBook, type Record, type RemoteBook } from './sync.js'
+
+import type { ShelfLayout } from './shelf-sync.js'
 
 type SyncContext = {
   onComputer: boolean
+  trackLastBook: boolean
   bookshelf: {
     readonly books: readonly (BookInfo & { updated?: string })[]
     readonly busy: boolean
+    readonly shelfLayout: ShelfLayout
+    receiveShelfLayout(layout: ShelfLayout): void
     setLibraryBusy(busy: boolean): void
     receiveBook(entry: BookInfo & { updated: string }): boolean
     paintLibrary(): void
@@ -24,7 +29,7 @@ type SyncContext = {
 }
 
 export function createReaderSync({
-  onComputer, bookshelf, readLocal, saveLocal, readRecord, applyRemoteRecord, currentReading,
+  onComputer, trackLastBook, bookshelf, readLocal, saveLocal, readRecord, applyRemoteRecord, currentReading,
   restoreReadingPosition, loadBook, storeBook, openBook, showError,
 }: SyncContext) {
   const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
@@ -36,7 +41,7 @@ export function createReaderSync({
   }
 
   function saveLast(id: string | null) {
-    saveLocal('lastBook', id && { id, at: new Date().toISOString() })
+    if (trackLastBook) saveLocal('lastBook', id && { id, at: new Date().toISOString() })
   }
 
   function cancelScheduledSync(id: string) {
@@ -66,13 +71,33 @@ export function createReaderSync({
   }
 
   async function syncLast() {
+    if (!trackLastBook) return
     const remote = await exchangeLast(readLast())
     saveLocal('lastBook', newerLast(readLast(), remote))
   }
 
+  let shelfExchange = Promise.resolve()
+  let shelfTimer: ReturnType<typeof setTimeout> | undefined
+
+  function syncShelf() {
+    const exchange = shelfExchange.catch(() => {}).then(async () => {
+      bookshelf.receiveShelfLayout(await exchangeShelfLayout(bookshelf.shelfLayout))
+    })
+    shelfExchange = exchange
+    return exchange
+  }
+
+  function scheduleShelfSync() {
+    if (!onComputer) return
+    clearTimeout(shelfTimer)
+    shelfTimer = setTimeout(() => void syncShelf().catch(showError), 250)
+  }
+
   async function syncAll() {
+    await syncShelf()
     if (onComputer) {
-      const remote = new Set((await listRemote()).map(item => item.id))
+      const { books, deleted = [] } = await listRemoteCatalog()
+      const remote = new Set([...books.map(item => item.id), ...deleted])
       for (const info of bookshelf.books) {
         const stored = !remote.has(info.id) && await loadBook(info.id)
         if (stored) await uploadBook(stored)
@@ -88,19 +113,32 @@ export function createReaderSync({
   const phonePairing = element('phone-pairing')
 
   phoneConnection.addEventListener('toggle', async () => {
-    if (!onComputer || !phoneConnection.open || phonePairing.dataset.loaded) return
+    if (!onComputer || !phoneConnection.open) return
     phonePairing.textContent = '正在读取连接信息…'
     try {
       const response = await fetch('/api/phone-connection', { cache: 'no-store' })
       if (!response.ok) throw new Error('无法读取连接信息，请重启 Reader 服务后重试。')
-      const { addresses, code } = await response.json() as { addresses: string[], code: string }
+      const { addresses, code, pairing = [] } = await response.json() as {
+        addresses: string[]
+        code: string
+        pairing?: { address: string; qr: string }[]
+      }
       element('phone-addresses').replaceChildren(...addresses.map(address => {
         const item = document.createElement('li')
         item.textContent = address
+        const qr = pairing.find(entry => entry.address === address)?.qr
+        if (qr) {
+          const image = document.createElement('img')
+          image.src = qr
+          image.alt = '扫描二维码连接 ' + address
+          image.className = 'phone-pairing-qr'
+          item.append(image)
+        }
         return item
       }))
-      phonePairing.textContent = (addresses.length ? '' : '未找到可用的网络地址。') + '配对码：' + code
-      phonePairing.dataset.loaded = 'true'
+      phonePairing.textContent = addresses.length
+        ? (pairing.length ? '' : '二维码暂不可用。') + '配对码：' + code
+        : '未找到可用的局域网地址。'
     } catch (error) {
       phonePairing.textContent = error instanceof Error ? error.message : String(error)
     }
@@ -197,6 +235,7 @@ export function createReaderSync({
   let uploading = Promise.resolve()
   function queueUpload(stored: Book) {
     if (onComputer) uploading = uploading.then(() => uploadBook(stored)).then(() => {}, showError)
+    return uploading
   }
 
   async function removeRemoteCopy(id: string) {
@@ -204,5 +243,5 @@ export function createReaderSync({
     await deleteRemoteBook(id)
   }
 
-  return { readLast, saveLast, syncRecord, syncLast, syncAll, paintSyncStatus, queueUpload, removeRemoteCopy, scheduleRecordSync, cancelScheduledSync }
+  return { readLast, saveLast, syncRecord, syncLast, syncAll, syncShelf, scheduleShelfSync, paintSyncStatus, queueUpload, removeRemoteCopy, scheduleRecordSync, cancelScheduledSync }
 }

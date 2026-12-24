@@ -1,5 +1,5 @@
 import { ReadingBlocks } from './reading-blocks.js'
-import { PdfView } from './pdf.js'
+import { PdfView, type PdfAiAction } from './pdf.js'
 import type { Epub, Target } from './epub.js'
 import type { Hit } from './document.js'
 import type { Marks } from './notes.js'
@@ -17,12 +17,13 @@ type ViewportContext = {
   readingActivity: () => void
   paintMarginNotes: () => void
   showError: (error: unknown) => void
+  onPdfAiAction?: PdfAiAction
   processDocument: <T>(request: object) => Promise<T>
   marksAt: (index: number) => { underlines: ReturnType<Marks['get']>; notes: ReturnType<Marks['get']> }
 }
 
 export function createReaderViewport({
-  content, currentBook, checkpoint, readingActivity, paintMarginNotes, showError, processDocument, marksAt,
+  content, currentBook, checkpoint, readingActivity, paintMarginNotes, showError, onPdfAiAction, processDocument, marksAt,
 }: ViewportContext) {
   const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
   const readingBlocks = new ReadingBlocks(content)
@@ -47,13 +48,13 @@ export function createReaderViewport({
 
   function positionLabel(position: Position, separator = ' · ') {
     const book = currentBook()
-    if (book?.pdf) return '第 ' + (position.block + 1) + ' 页'
+    if (book?.pdf || book?.pdfUrl) return '第 ' + (position.block + 1) + ' 页'
     return '第 ' + (position.block + 1) + ' 段' + separator + '原文偏移 ' + position.offset
   }
 
   function positionPercentage(position: Position) {
     const book = currentBook()
-    if (book?.pdf) return pdfView?.pageCount ? Math.min(100, Math.round((position.block + 1) * 100 / pdfView.pageCount)) : 0
+    if (book?.pdf || book?.pdfUrl) return pdfView?.pageCount ? Math.min(100, Math.round((position.block + 1) * 100 / pdfView.pageCount)) : 0
     if (chapterBlocks.length && book?.blocks.length === 1 && !book.blocks[0].text) {
       return Math.round(((position.chapter ?? 0) + 1) * 100 / chapterBlocks.length)
     }
@@ -62,7 +63,7 @@ export function createReaderViewport({
 
   function paintProgress(position: Position) {
     const book = currentBook()
-    if (book?.pdf) {
+    if (book?.pdf || book?.pdfUrl) {
       element('progress').textContent = pdfView?.pageCount ? positionLabel(position) + ' / ' + pdfView.pageCount : ''
       return
     }
@@ -82,7 +83,7 @@ export function createReaderViewport({
 
   function currentPosition(top = content.getBoundingClientRect().top + content.clientTop): Position {
     const book = currentBook()
-    if (book?.pdf) return { block: (pdfView?.page ?? 1) - 1, offset: 0 }
+    if (book?.pdf || book?.pdfUrl) return { block: (pdfView?.page ?? 1) - 1, offset: 0 }
     const index = readingBlocks.indexAt(top)
     const position: Position = { block: index, offset: book?.blocks[index]?.offset || 0 }
     if (chapterBlocks.length) {
@@ -228,6 +229,7 @@ export function createReaderViewport({
           parent.append(styled)
           parent = styled
         }
+        if (color && parent.closest('a[href]')) color = undefined
         if (color || scale) {
           const textStyle = document.createElement('span')
           if (color && !isGray(color)) textStyle.style.color = color
@@ -286,6 +288,7 @@ export function createReaderViewport({
   goBack.onclick = () => {
     const target = returns.pop()
     if (target) {
+      keyboardScrollRemaining = 0
       readingBlocks.show(target.block)
       const top = content.getBoundingClientRect().top + content.clientTop
       const bounds = readingBlocks.bounds(target.block)
@@ -307,6 +310,7 @@ export function createReaderViewport({
   nextChapter.onclick = () => jumpToChapter({ chapter: activeChapter + 1 })
 
   function prepareEpub(book?: Book) {
+    keyboardScrollRemaining = 0
     for (const asset of epubAssets.values()) URL.revokeObjectURL(asset.url)
     epubAssets.clear()
     epubBlocks.clear()
@@ -393,6 +397,7 @@ export function createReaderViewport({
   function navigate(index: number, hit?: Hit, marker?: string, trackMove = true) {
     const book = currentBook()
     if (!book) return
+    keyboardScrollRemaining = 0
     index = Math.max(0, Math.min(book.blocks.length - 1, index))
     index = markerBlocks.get(marker ?? '') ?? index
     readingBlocks.show(index)
@@ -420,7 +425,8 @@ export function createReaderViewport({
   }
 
   function restorePosition(position: Position, trackMove = true) {
-    if (currentBook()?.pdf) {
+    const book = currentBook()
+    if (book?.pdf || book?.pdfUrl) {
       pdfView?.goTo(Math.max(1, Math.trunc(position.block) + 1))
       return
     }
@@ -436,6 +442,42 @@ export function createReaderViewport({
   }
 
   new ResizeObserver(updateEpubScrollSpace).observe(content)
+
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+  let keyboardScrollRemaining = 0
+  let keyboardScrollFrame = 0
+
+  function animateKeyboardScroll() {
+    keyboardScrollFrame = 0
+    if (content.closest('[hidden], [inert]')) keyboardScrollRemaining = 0
+    if (!keyboardScrollRemaining) return
+
+    const step = Math.sign(keyboardScrollRemaining) * Math.ceil(Math.abs(keyboardScrollRemaining) / 3)
+    const previous = content.scrollTop
+    content.scrollTop += step
+    keyboardScrollRemaining = content.scrollTop === previous ? 0 : keyboardScrollRemaining - step
+    if (keyboardScrollRemaining) keyboardScrollFrame = requestAnimationFrame(animateKeyboardScroll)
+  }
+
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (!currentBook()?.epub || content.closest('[hidden], [inert]') || document.querySelector('dialog[open]')) return
+    const target = event.target
+    if (target instanceof HTMLElement && target.isContentEditable) return
+    if (target instanceof Element && target.closest('input, textarea, select, [popover]')) return
+
+    event.preventDefault()
+    const distance = event.key === 'ArrowDown' ? 40 : -40
+    if (reducedMotion.matches) {
+      keyboardScrollRemaining = 0
+      content.scrollTop += distance
+      return
+    }
+    if (keyboardScrollRemaining * distance < 0) keyboardScrollRemaining = 0
+    keyboardScrollRemaining += distance
+    if (!keyboardScrollFrame) keyboardScrollFrame = requestAnimationFrame(animateKeyboardScroll)
+  })
 
   function closePdf() {
     pdfView?.close()
@@ -506,7 +548,7 @@ export function createReaderViewport({
   }
 
   content.onscroll = () => {
-    if (currentBook()?.pdf || readingBlocks.consumeCompensatedScroll()) return
+    if (currentBook()?.pdf || currentBook()?.pdfUrl || readingBlocks.consumeCompensatedScroll()) return
     readingBlocks.showViewport()
     readingActivity()
   }
@@ -534,13 +576,14 @@ export function createReaderViewport({
   }
 
   function mount(book: Book, position: Position, keepMounted: boolean) {
-    content.hidden = Boolean(book.pdf)
-    if (book.pdf) {
+    const pdf = book.pdfUrl ?? book.pdf
+    content.hidden = Boolean(pdf)
+    if (pdf) {
       readingBlocks.reset()
       paintMarginNotes()
       paintProgress(position)
-      pdfView = new PdfView(pdfHost, book.pdf, book.name, Math.max(1, Math.trunc(position.block) + 1),
-        checkpoint, readingActivity, showError)
+      pdfView = new PdfView(pdfHost, pdf, book.id, book.name, Math.max(1, Math.trunc(position.block) + 1),
+        checkpoint, readingActivity, showError, onPdfAiAction)
     } else {
       const markdown = /\.m(?:d|arkdown)$/i.test(book.name)
       readingBlocks.reset(book.blocks.length, index => renderBlock(book.blocks[index].text, index, markdown,
@@ -566,10 +609,6 @@ export function createReaderViewport({
       epubNote.close()
       return true
     },
-    goBackIfAvailable() {
-      if (goBack.hidden) return false
-      goBack.click()
-      return true
-    },
+    hasReturnPoint() { return returns.length > 0 },
   }
 }

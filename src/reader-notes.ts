@@ -39,6 +39,7 @@ export function createReaderNotes({
   let savedMarginNotes: { card: HTMLButtonElement; note: Note }[] = []
   let menuExcerpt: Excerpt | undefined
   let menuRange: Range | undefined
+  let menuClick: { x: number; y: number } | undefined
   let underlines: Marks = new Map()
   let noteUnderlines: Marks = new Map()
   const notes = element('notes')
@@ -232,8 +233,10 @@ export function createReaderNotes({
     const top = Math.max(0, viewport.top)
     const bottom = Math.min(innerHeight, viewport.bottom)
     const free = freeNoteTarget?.free
-    const point = free && new DOMRect(viewport.left + free.x * content.clientWidth,
-      viewport.top + free.y - content.scrollTop, 1, 1)
+    const point = menuClick
+      ? new DOMRect(viewport.left + menuClick.x, viewport.top + menuClick.y - content.scrollTop, 1, 1)
+      : free && new DOMRect(viewport.left + free.x * content.clientWidth,
+        viewport.top + free.y - content.scrollTop, 1, 1)
     const visible = (point ? [point] : Array.from(menuRange?.getClientRects() ?? []))
       .filter(rect => rect.width && rect.bottom > top && rect.top < bottom)
     if (!visible.length) {
@@ -262,6 +265,7 @@ export function createReaderNotes({
   selectionActions.addEventListener('toggle', () => {
     if (!selectionActions.matches(':popover-open')) {
       menuRange = undefined
+      menuClick = undefined
       freeNoteTarget = undefined
     }
   })
@@ -286,7 +290,7 @@ export function createReaderNotes({
     return false
   }
 
-  function openSelectionMenu(x: number, y: number, button: number) {
+  function openSelectionMenu(x: number, y: number, button: number, anchorAtClick = false) {
     if (!currentBook()) return false
     const selected = readSelection()
     const range = selected && getSelection()?.getRangeAt(0)
@@ -297,6 +301,9 @@ export function createReaderNotes({
     menuExcerpt = onSelection ? selected : undefined
     menuRange = onSelection ? range.cloneRange() : undefined
     const viewport = content.getBoundingClientRect()
+    menuClick = anchorAtClick && onSelection
+      ? { x: x - viewport.left, y: y - viewport.top + content.scrollTop }
+      : undefined
     freeNoteTarget = onSelection ? undefined : {
       at: currentPosition(),
       free: { x: (x - viewport.left) / content.clientWidth, y: y - viewport.top + content.scrollTop },
@@ -329,7 +336,7 @@ export function createReaderNotes({
 
   content.addEventListener('contextmenu', event => {
     if (touch) return
-    if (openSelectionMenu(event.clientX, event.clientY, event.button)) event.preventDefault()
+    if (openSelectionMenu(event.clientX, event.clientY, event.button, true)) event.preventDefault()
   })
 
   freeNoteAction.onclick = () => {
@@ -397,7 +404,7 @@ export function createReaderNotes({
       card.remove()
     }
     savedMarginNotes = []
-    if (book && !book.pdf) {
+    if (book && !book.pdf && !book.pdfUrl) {
       for (const note of currentRecord().notes) {
         if (!note.text || (!note.free && (!note.excerpt || !book.blocks[note.excerpt.start.block]))) continue
         const card = document.createElement('button')

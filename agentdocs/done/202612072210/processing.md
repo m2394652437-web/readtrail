@@ -1,0 +1,3 @@
+Android calculates a visible folder tree from placements for downloaded books, phone-created folders, and their ancestors. The shelf grid and move dialog use that tree. Existing order handling keeps hidden slots. Folder creation saves local provenance atomically alongside the layout, and sync sends all shared layout sections, including empty phone-created folders. Incoming updates retain the phone's local provenance. Folders in an unmarked layout from the initial folder-sync build have unknown origin and appear when relevant downloads exist.
+
+Android JVM tests passed, including hidden desktop branches, ancestors, phone folder persistence and outbound inclusion, and retention of a hidden sort slot. git diff --check passed.

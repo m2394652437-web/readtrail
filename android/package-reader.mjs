@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, writeFile, copyFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, readdir, writeFile, copyFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { resolve } from 'node:path'
 
@@ -9,8 +9,9 @@ await mkdir(target, { recursive: true })
 for (const file of ['index.html', 'style.css']) {
   await copyFile(new URL(file, root), resolve(target, file))
 }
+await cp(new URL('vendor/pdfjs/', root), resolve(target, 'pdfjs'), { recursive: true })
 for (const file of await readdir(new URL('src/', root))) {
-  if (!file.endsWith('.ts')) continue
+  if (!/^[a-z0-9-]+\.ts$/.test(file)) continue
   const source = await readFile(new URL('src/' + file, root), 'utf8')
   await writeFile(resolve(target, file.replace(/\.ts$/, '.js')), stripTypeScriptTypes(source))
 }

@@ -1,0 +1,1 @@
+97 Node tests passed. Chromium exercised desktop publishing, receiving simulated Android edits, preserving a slot for an undownloaded book, and deletion. Android layout JVM tests passed and the APK compiled against API 35. apksigner verified the debug-signed APK at android/build/readtrail.apk. No Android device was connected for UI verification.

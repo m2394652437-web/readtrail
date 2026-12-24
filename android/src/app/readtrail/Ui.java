@@ -21,6 +21,8 @@ import java.util.concurrent.Executors;
 // The web app's colors (style.css :root) and square controls: the project draws no rounded corners.
 final class Ui {
     static final ExecutorService WORK = Executors.newSingleThreadExecutor();
+    // Network timeouts must not queue ahead of local opens, PDF rendering or progress saves.
+    static final ExecutorService READER_SYNC = Executors.newSingleThreadExecutor();
     static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     final Activity activity;

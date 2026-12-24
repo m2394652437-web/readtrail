@@ -1,0 +1,1 @@
+Implemented bidirectional folder layout exchange using the existing authenticated sync server. Desktop publishes local edits and refreshes the visible shelf. Android exchanges layout when the existing sync button is pressed and applies placements when a book is downloaded. Existing shelf layouts seed the first exchange; deleting a folder preserves books and reading records.

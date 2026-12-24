@@ -1,4 +1,5 @@
 import { enablePanelResize } from './panel-resize.js'
+import { readerPlatform } from './reader-platform.js'
 import type { Position } from './sync.js'
 
 type ReaderControls = {
@@ -156,6 +157,7 @@ export function setupReaderControls({
   theme.onchange = () => {
     document.documentElement.dataset.theme = theme.value
     saveLocal('theme', theme.value)
+    readerPlatform.desktopSetTheme(theme.value)
   }
 
   lineSpacing.onchange = () => {
@@ -236,6 +238,7 @@ export function setupReaderControls({
     }
     const savedTheme = readLocal('theme', '')
     if (savedTheme === 'light' || savedTheme === 'dark') theme.value = document.documentElement.dataset.theme = savedTheme
+    readerPlatform.desktopSetTheme(theme.value)
     const savedReadingWidth = readLocal('readingWidth', readingWidth.value)
     if (Array.from(readingWidth.options).some(option => option.value === savedReadingWidth)) {
       readingWidth.value = savedReadingWidth

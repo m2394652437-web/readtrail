@@ -1,3 +1,4 @@
+import type { ShelfLayout } from './shelf-sync.js'
 import type { Block } from './document.js'
 import type { Epub } from './epub.js'
 
@@ -11,7 +12,7 @@ export type Record = { position: Position; positionAt: string; sessions: Session
 export type LastBook = { id: string; at: string }
 // `updated` is only set on copies downloaded from the computer.
 export type BookInfo = { id: string; name: string; updated?: string }
-export type Book = BookInfo & { blocks: Block[]; epub?: Epub; pdf?: Blob }
+export type Book = BookInfo & { blocks: Block[]; epub?: Epub; pdf?: Blob; pdfUrl?: string; source?: Blob }
 export type RemoteBook = { id: string; name: string; updated: string }
 
 const epoch = new Date(0).toISOString()
@@ -66,7 +67,7 @@ export function newerLast(a: LastBook | null, b: LastBook | null) {
 
 export class SyncError extends Error {}
 
-export async function encodeBook(book: Book) {
+export async function encodeBook({ source, ...book }: Book) {
   if (book.pdf) return { ...book, pdf: (await book.pdf.bytes()).toBase64() }
   if (!book.epub) return book
   const assets = await Promise.all(book.epub.assets.map(async ([key, blob, width, height]) =>
@@ -111,8 +112,16 @@ async function call(path: string, method = 'GET', body?: unknown) {
 
 const bookPath = (id: string) => '/api/books/' + encodeURIComponent(id)
 
+export async function exchangeShelfLayout(layout: ShelfLayout): Promise<ShelfLayout> {
+  return call('/api/shelf', 'POST', layout)
+}
+
+export async function listRemoteCatalog(): Promise<{ books: RemoteBook[]; deleted?: string[] }> {
+  return call('/api/library')
+}
+
 export async function listRemote(): Promise<RemoteBook[]> {
-  return (await call('/api/library')).books
+  return (await listRemoteCatalog()).books
 }
 
 export async function downloadBook(id: string) {

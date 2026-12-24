@@ -1,0 +1,2 @@
+- 将 PdfTextureStore 提取到 desktop/pdf_texture_store.h。页号和旋转角各占 32 位，避免锁内构造字符串。替换同页纹理时直接更新已有节点并移至队首，保留原有容量和字节上限。
+- desktop/test.sh 统一执行正文、缓存和 PDF 滚动测试。

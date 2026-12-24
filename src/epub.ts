@@ -56,8 +56,8 @@ function archivePath(href: string, base = archiveRoot) {
   return decodeURIComponent(url.pathname.slice(1))
 }
 
-function parseXml(source: string) {
-  const doc = new DOMParser().parseFromString(source, 'application/xml')
+function parseXml(source: string, Parser: typeof DOMParser) {
+  const doc = new Parser().parseFromString(source, 'application/xml')
   if (doc.getElementsByTagNameNS('*', 'parsererror').length) throw new Error('EPUB 目录格式无效。')
   return doc
 }
@@ -69,6 +69,7 @@ type NavEntry = { title: string; depth: number; target: Target }
 type Chapter = { title: string; offset: number; anchors: [string, number, number][] }
 export type Epub = {
   title?: string
+  author?: string
   coverKey?: string | null
   chapters: Chapter[]
   toc: NavEntry[]
@@ -173,7 +174,10 @@ async function chapterColors(root: DocumentFragment, source: string, frame: HTML
   return { elements, body: textStyle(doc.body) }
 }
 
-async function extractChapter(source: string, readColors?: ColorReader) {
+type EpubDom = Pick<Window & typeof globalThis, 'document' | 'DOMParser' | 'Element' | 'Node' | 'NodeFilter' | 'XMLSerializer'>
+
+async function extractChapter(source: string, dom: EpubDom, readColors?: ColorReader) {
+  const { document, Element, Node, NodeFilter, XMLSerializer } = dom
   const template = document.createElement('template')
   template.innerHTML = source
   const root = template.content
@@ -267,16 +271,21 @@ async function extractChapter(source: string, readColors?: ColorReader) {
   return { text, title, anchors, images, spans, notes, offsetAt }
 }
 
-export async function readEpub(file: File): Promise<{ text: string; epub: Epub }> {
+export async function readEpub(file: File, importer?: {
+  dom: EpubDom
+  imageDimensions: (blob: Blob) => Promise<{ width: number; height: number }>
+}): Promise<{ text: string; epub: Epub }> {
+  const dom = importer?.dom ?? window
+  const { document, DOMParser } = dom
   const read = await openArchive(file)
   const readText = async (path: string) => (await read(path)).text()
-  const container = parseXml(await readText('META-INF/container.xml'))
+  const container = parseXml(await readText('META-INF/container.xml'), DOMParser)
   const rootfile = container.getElementsByTagNameNS('*', 'rootfile')[0]?.getAttribute('full-path')
   if (!rootfile) throw new Error('EPUB 缺少书籍目录。')
   const packagePath = archivePath(rootfile)
   const urlFor = (path: string) => new URL(path.split('/').map(encodeURIComponent).join('/'), archiveRoot)
   const base = urlFor(packagePath)
-  const pkg = parseXml(await readText(packagePath))
+  const pkg = parseXml(await readText(packagePath), DOMParser)
   const manifest = pkg.getElementsByTagNameNS('*', 'manifest')[0]
   const spine = pkg.getElementsByTagNameNS('*', 'spine')[0]
   if (!manifest || !spine) throw new Error('EPUB 缺少章节目录。')
@@ -305,15 +314,17 @@ export async function readEpub(file: File): Promise<{ text: string; epub: Epub }
       id = item.fallback
     }
   }
-  const title = pkg.getElementsByTagNameNS('*', 'metadata')[0]
-    ?.getElementsByTagNameNS('*', 'title')[0]?.textContent?.trim() || undefined
+  const metadata = pkg.getElementsByTagNameNS('*', 'metadata')[0]
+  const title = metadata?.getElementsByTagNameNS('*', 'title')[0]?.textContent?.trim() || undefined
+  const author = Array.from(metadata?.getElementsByTagNameNS('*', 'creator') ?? [],
+    creator => creator.textContent?.trim()).filter(Boolean).join('、') || undefined
   const pages: NavEntry[] = []
   const landmarks: NavEntry[] = []
-  const epub: Epub = { title, chapters: [], toc: [], pages, landmarks, images: [], assets: [], spans: [] }
+  const epub: Epub = { title, author, chapters: [], toc: [], pages, landmarks, images: [], assets: [], spans: [] }
   const assets = new Map<string, Blob | undefined>()
   const paths = new Map<string, number>()
   const spineSources: { source: Awaited<ReturnType<typeof extractChapter>>; path: string; originalPath?: string }[] = []
-  const imageChapter = (path: string) => extractChapter('<img src="' + urlFor(path).href + '">')
+  const imageChapter = (path: string) => extractChapter('<img src="' + urlFor(path).href + '">', dom)
   const styleCache = new Map<string, Promise<string>>()
   let frame: HTMLIFrameElement | undefined
   try {
@@ -323,7 +334,7 @@ export async function readEpub(file: File): Promise<{ text: string; epub: Epub }
       if (!item) continue
       const base = urlFor(item.path)
       const source = contentTypes.includes(item.type)
-        ? await extractChapter(await readText(item.path), async (root, source) => {
+        ? await extractChapter(await readText(item.path), dom, importer ? undefined : async (root, source) => {
           if (!root.querySelector('style, link[rel~="stylesheet" i], [style], font[color]') &&
               !/<(?:html|body)\b[^>]*\bstyle\s*=/i.test(source)) return
           frame ??= await openColorFrame()
@@ -416,6 +427,15 @@ export async function readEpub(file: File): Promise<{ text: string; epub: Epub }
   }
   for (const [key, blob] of assets) {
     if (!blob) continue
+    if (importer) {
+      try {
+        const { width, height } = await importer.imageDimensions(blob)
+        if (width > 0 && height > 0) epub.assets.push([key, blob, width, height])
+      } catch {
+        // A broken illustration should not prevent reading the chapter.
+      }
+      continue
+    }
     const image = document.createElement('img')
     image.src = URL.createObjectURL(blob)
     try {

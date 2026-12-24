@@ -5,12 +5,15 @@ import { randomInt } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { execFile } from 'node:child_process'
 import { stripTypeScriptTypes } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { createWeReadHandler } from './weread.mjs'
 import { createAiHandler } from './ai.mjs'
-import { createLibraryHandler, authorized, trustedHost, writeAtomic } from './library.mjs'
+import { createLibraryHandler, authorized, trustedHost, writeAtomic, readBodyBytes } from './library.mjs'
+import { desktopCover } from './desktop-cover.mjs'
 
 const routes = {
   '/': ['index.html', 'text/html'],
+  '/pair.html': ['pair.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
   '/sw.js': ['sw.js', 'text/javascript'],
 }
@@ -58,6 +61,7 @@ function servePdfAsset(request, response, path) {
   }).end(request.method === 'HEAD' ? undefined : data)
 }
 const port = Number(process.env.PORT || 4173)
+const host = process.env.HOST || '0.0.0.0'
 const keyFile = new URL('.weread-key', import.meta.url)
 let key = process.env.WEREAD_API_KEY
 try {
@@ -78,12 +82,14 @@ if (!code) {
   code = Array.from({ length: 8 }, () => letters[randomInt(letters.length)]).join('')
   writeAtomic(codeFile, code + '\n', 0o600)
 }
-const handleLibrary = createLibraryHandler({ dir: new URL('data/', import.meta.url), code })
+const libraryDir = new URL('data/', import.meta.url)
+const handleLibrary = createLibraryHandler({ dir: libraryDir, code })
 const handleAi = createAiHandler({ file: new URL('.ai-config', import.meta.url) })
 
 function phoneAddresses() {
   return Object.values(networkInterfaces()).flat()
-    .filter(address => address.family === 'IPv4' && !address.internal)
+    .filter(address => address.family === 'IPv4' && !address.internal &&
+      (host === '0.0.0.0' || host === '::' || host === address.address))
     .map(address => 'http://' + address.address + ':' + port)
 }
 
@@ -157,6 +163,21 @@ function listFonts(response) {
   })
 }
 
+function storedReadableBook(id) {
+  const book = JSON.parse(readFileSync(new URL('books/' + id + '.json', libraryDir), 'utf8'))
+  let name = book.name.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '_')
+  if (typeof book.pdf === 'string') return { name, bytes: Buffer.from(book.pdf, 'base64') }
+  let end = 0
+  const text = book.blocks.map(block => {
+    const separator = block.offset > end ? '\n' : ''
+    end = block.offset + block.text.length
+    return separator + block.text
+  }).join('')
+  if (!text.trim()) return null
+  if (!/\.(txt|md|markdown)$/i.test(name)) name = name.replace(/\.[^.]+$/, '') + '.txt'
+  return { name, bytes: Buffer.from(text) }
+}
+
 createServer((request, response) => {
   const path = request.url?.split('?')[0] ?? ''
   if (path.startsWith('/pdfjs/')) {
@@ -177,7 +198,7 @@ createServer((request, response) => {
       send(403, { error: '只能从阅迹页面访问。' })
       return
     }
-    if (/^\/api\/(library|last)$|^\/api\/(books|records)\//.test(path)) {
+    if (/^\/api\/(library|last|shelf|import|recent|calendar|vocab)$|^\/api\/(books|records)\//.test(path)) {
       void handleLibrary(request, response)
       return
     }
@@ -186,13 +207,87 @@ createServer((request, response) => {
       send(403, { error: '只能在电脑上使用。' })
       return
     }
+    const cover = /^\/api\/covers\/([\w-]{1,80})$/.exec(path)
+    if (cover) {
+      if (request.method !== 'GET') {
+        response.setHeader('Allow', 'GET')
+        send(405, { error: '请求方式无效。' })
+        return
+      }
+      const id = cover[1]
+      void desktopCover(new URL('books/' + id + '.json', libraryDir), id, new URL('covers/', libraryDir)).then(image => {
+        if (!image) {
+          send(404, { error: '没有可用的封面。' })
+          return
+        }
+        response.writeHead(200, {
+          'Content-Type': image.type,
+          'Content-Length': image.bytes.length,
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        }).end(image.bytes)
+      }).catch(() => send(500, { error: '无法读取封面。' }))
+      return
+    }
     if (path === '/api/phone-connection') {
       if (request.method !== 'GET') {
         response.setHeader('Allow', 'GET')
         send(405, { error: '请求方式无效。' })
         return
       }
-      send(200, { addresses: phoneAddresses(), code })
+      const addresses = phoneAddresses()
+      void (async () => {
+        const { default: qrCode } = await import('qrcode')
+        const pairing = await Promise.all(addresses.map(async address => {
+          const link = new URL('/pair.html', address)
+          link.hash = new URLSearchParams({ code }).toString()
+          return { address, qr: await qrCode.toDataURL(link.href, { scale: 6 }) }
+        }))
+        send(200, { addresses, code, pairing })
+      })().catch(() => send(200, { addresses, code, pairing: [] }))
+      return
+    }
+    const readableBook = /^\/api\/open-book-location\/([\w-]{1,80})(\/stored)?$/.exec(path)
+    if (readableBook) {
+      if (request.method !== 'POST') {
+        response.setHeader('Allow', 'POST')
+        send(405, { error: '请求方式无效。' })
+        return
+      }
+      void (async () => {
+        let name, bytes
+        if (readableBook[2]) {
+          const copy = storedReadableBook(readableBook[1])
+          if (!copy) {
+            send(404, { error: '这份文档没有可导出的文字。' })
+            return
+          }
+          name = copy.name
+          bytes = copy.bytes
+        } else {
+          try { name = decodeURIComponent(request.headers['x-reader-filename'] ?? '') } catch {}
+        }
+        if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || Buffer.byteLength(name) > 220 ||
+          !/\.(pdf|epub|txt|md|markdown)$/i.test(name)) {
+          send(400, { error: '文件名无效。' })
+          return
+        }
+        const directory = new URL('readable/' + readableBook[1] + '/', libraryDir)
+        if (!readableBook[2]) bytes = await readBodyBytes(request, 256 << 20)
+        writeAtomic(new URL(encodeURIComponent(name), directory), bytes, 0o600)
+        const folder = fileURLToPath(directory)
+        const finish = error => {
+          if (error) send(500, { error: '无法打开阅迹副本目录。' })
+          else send(200, { opened: true })
+        }
+        execFile('gio', ['open', folder], { timeout: 5000 }, error => {
+          if (error?.code === 'ENOENT') execFile('xdg-open', [folder], { timeout: 5000 }, finish)
+          else finish(error)
+        })
+      })().catch(error => {
+        if (error.code === 'ENOENT') send(404, { error: '电脑上没有这份文档。' })
+        else send(error.status ?? 500, { error: '无法生成可读副本。' })
+      })
       return
     }
   }
@@ -217,7 +312,7 @@ createServer((request, response) => {
     return
   }
   const name = request.url?.match(script)?.[1]
-  const route = Object.hasOwn(routes, request.url) ? routes[request.url] : name && ['src/' + name + '.ts', 'text/javascript']
+  const route = Object.hasOwn(routes, path) ? routes[path] : name && ['src/' + name + '.ts', 'text/javascript']
   let source
   try {
     source = route && readFileSync(new URL(route[0], import.meta.url), 'utf8')
@@ -232,7 +327,7 @@ createServer((request, response) => {
   if (file === 'sw.js') source = 'const scripts = ' + JSON.stringify(scripts()) + '\n' + source
   response.writeHead(200, { 'Content-Type': type + '; charset=utf-8' })
   response.end(file.endsWith('.ts') ? stripTypeScriptTypes(source) : source)
-}).listen(port, process.env.HOST || '0.0.0.0', () => {
+}).listen(port, host, () => {
   console.log('阅读器已启动 · http://127.0.0.1:' + port)
   for (const address of phoneAddresses()) console.log('手机访问 · ' + address)
   console.log('手机配对码：' + code)

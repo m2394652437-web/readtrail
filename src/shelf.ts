@@ -83,7 +83,7 @@ export function shelfDrop(dragged: number, target: DropTarget | undefined, x: nu
   if (!target) return
   // Only a folder's middle takes the drop; its edges place the tile beside it.
   const fraction = (x - target.left) / target.width
-  if (target.folder && fraction >= .25 && fraction <= .75) return 'into'
+  if (target.folder && fraction >= .2 && fraction <= .8) return 'into'
   // Beside a folder its own slot stays put, so the pointer can go on to its center.
   const after = target.folder ? x >= target.left + target.width / 2 : target.index > dragged
   if (target.index + (after ? 1 : -1) !== dragged) return after ? 'after' : 'before'
@@ -92,30 +92,35 @@ export function shelfDrop(dragged: number, target: DropTarget | undefined, x: nu
 export type PileLayer = { bookId?: string; bundle: boolean }
 
 // Same order as the folder's own grid: subfolders, then books, then the saved order.
-function folderTiles(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, id: string) {
+function folderTiles(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, id?: string, rootOrder: string[] = []) {
+  const rootGroupIds = id === undefined ? new Set(groups.map(group => group.id)) : undefined
   const keys = [
     ...groups.filter(g => g.parentId === id).map(g => `group:${g.id}`),
-    ...books.filter(b => b.groupId === id).map(b => `book:${b.id}`),
+    ...books.filter(b => rootGroupIds
+      ? !b.groupId || !rootGroupIds.has(b.groupId)
+      : b.groupId === id).map(b => `book:${b.id}`),
   ]
-  return orderTiles(keys, orders[id] ?? [])
+  return orderTiles(keys, id === undefined ? rootOrder : orders[id] ?? [])
 }
 
-export function folderPile(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, group: ShelfGroup): PileLayer[] {
-  const seen = new Set([group.id])
+export function folderPile(groups: ShelfGroup[], books: ShelfBook[], orders: Record<string, string[]>, group?: ShelfGroup, rootOrder: string[] = [],
+  displayOrder?: (keys: string[], groupId?: string) => string[]): PileLayer[] {
+  const tiles = (id?: string) => {
+    const keys = folderTiles(groups, books, orders, id, rootOrder)
+    return displayOrder ? displayOrder(keys, id) : keys
+  }
+  const seen = new Set([group?.id])
   const firstBook = (id: string): string | undefined => {
     if (seen.has(id)) return
     seen.add(id)
-    for (const key of folderTiles(groups, books, orders, id)) {
+    for (const key of tiles(id)) {
       const found = key.startsWith('book:') ? key.slice(5) : firstBook(key.slice(6))
       if (found) return found
     }
   }
-  const layers = folderTiles(groups, books, orders, group.id).slice(0, 3).map((key): PileLayer => {
+  return tiles(group?.id).map((key): PileLayer => {
     if (key.startsWith('book:')) return { bookId: key.slice(5), bundle: false }
     const bookId = firstBook(key.slice(6))
     return bookId ? { bookId, bundle: true } : { bundle: true }
   })
-  if (!layers.length) return []
-  while (layers.length < 3) layers.push({ bundle: false })
-  return layers
 }

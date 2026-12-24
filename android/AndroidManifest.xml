@@ -5,6 +5,9 @@
     android:versionName="1.0">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <application
         android:label="阅迹"
         android:usesCleartextTraffic="true"
@@ -12,15 +15,24 @@
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="readtrail" android:host="pair" />
             </intent-filter>
         </activity>
         <activity
             android:name=".SharedReaderActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" />
+        <activity android:name=".PdfReaderActivity" />
+        <activity android:name=".PairScannerActivity" android:exported="false" />
         <!-- Handling rotation ourselves keeps the page and the reading session; a theme switch still restarts it. -->
         <activity
             android:name=".ReaderActivity"

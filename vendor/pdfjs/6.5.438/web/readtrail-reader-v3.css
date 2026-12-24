@@ -1,0 +1,110 @@
+*, ::before, ::after { border-radius: 0 !important; }
+
+#readtrailPdfAiActions:not([hidden]) {
+  position: fixed;
+  z-index: 100;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  color: #f4f2ec;
+  background: #2c2b27;
+  box-shadow: 0 4px 16px #0004;
+}
+
+#readtrailPdfAiActions button {
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+#readtrailPdfAiActions button:is(:hover, :focus-visible) { background: #ffffff24; }
+
+#mangaPagedMode::before {
+  -webkit-mask-image: var(--secondaryToolbarButton-scrollPage-icon);
+  mask-image: var(--secondaryToolbarButton-scrollPage-icon);
+}
+
+#mangaReadingMode::before {
+  -webkit-mask-image: var(--secondaryToolbarButton-spreadOdd-icon);
+  mask-image: var(--secondaryToolbarButton-spreadOdd-icon);
+}
+
+#mangaTiledMode::before {
+  -webkit-mask-image: var(--secondaryToolbarButton-scrollHorizontal-icon);
+  mask-image: var(--secondaryToolbarButton-scrollHorizontal-icon);
+}
+
+#mangaCoverPairing::before {
+  -webkit-mask-image: var(--secondaryToolbarButton-spreadOdd-icon);
+  mask-image: var(--secondaryToolbarButton-spreadOdd-icon);
+}
+
+.mangaReadingMode :is(#scrollModeButtons, #spreadModeButtons) { display: none; }
+
+.mangaPagedMode .toolbarHorizontalGroup:has(> #previous) {
+  display: flex !important;
+  flex-direction: row-reverse;
+}
+
+.mangaPagedMode :is(#previous, #next) { display: block !important; }
+.mangaPagedMode :is(#previous, #next)::before { rotate: 90deg; }
+
+.mangaReadingMode .pdfViewer {
+  /* Give each spread the same width, including when zoomed past the viewport. */
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+  row-gap: 6px;
+}
+
+.mangaReadingMode .pdfViewer .spread {
+  direction: ltr;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  align-items: start;
+  margin: 0;
+}
+
+.mangaReadingMode .pdfViewer .spread > .page {
+  grid-area: 1 / 1;
+  justify-self: end;
+  margin: 0;
+  border: 0;
+}
+
+.mangaReadingMode .pdfViewer .spread > .page:nth-child(1 of .page) {
+  grid-column: 2;
+  justify-self: start;
+}
+
+.mangaSingleCover .pdfViewer .spread:has(> .page[data-page-number="1"]) {
+  grid-template-columns: 1fr;
+}
+
+.mangaSingleCover .pdfViewer .spread:has(> .page[data-page-number="1"]) > .page {
+  grid-column: 1;
+  justify-self: center;
+}
+
+.mangaCoverKeepsPairs .pdfViewer .spread > .page:nth-child(1 of .page)[data-page-number="2"] {
+  grid-column: 1;
+  justify-self: end;
+}
+
+.mangaTiledMode #viewerContainer:has(> .scrollHorizontal) {
+  direction: rtl;
+}
+
+.mangaTiledMode .pdfViewer.scrollHorizontal {
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  margin: 0;
+}
+
+.mangaTiledMode .pdfViewer.scrollHorizontal > .page {
+  flex: none;
+  margin: 0;
+  border: 0;
+}

@@ -3,13 +3,14 @@ import { createReaderViewport } from './reader-viewport.js'
 import { createReadingHistory } from './reading-history.js'
 import { createReaderSync } from './reader-sync.js'
 import { createReaderNotes } from './reader-notes.js'
-import { bookFileName, createBookshelf } from './bookshelf.js'
+import { bookDisplayName, bookFileName, createBookshelf } from './bookshelf.js'
 import { createAiReader } from './ai-reader.js'
 import { readerPlatform } from './reader-platform.js'
+import { projectShelfGroups } from './shelf-sync.js'
 
 import { closeSession, idleLimit, movedSinceOpen, openingFor, openSession, placePosition, qualifiesForHistory, storedRecord, syncedRecord, type Opening } from './reading-clock.js'
 import { redrawnExcerpts, removeSessions } from './notes.js'
-import { mergeRecord, normalizeRecord, type Book, type BookInfo, type Record } from './sync.js'
+import { downloadBook, listRemote, mergeRecord, normalizeRecord, type Book, type BookInfo, type Record } from './sync.js'
 
 type StoredBook = Book & { pdfCover?: Blob }
 
@@ -21,6 +22,20 @@ const searchPanel = element<HTMLDetailsElement>('document-search')
 const notebookPanel = element<HTMLDetailsElement>('notebook')
 const status = element('status')
 const onComputer = !readerPlatform.android && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
+const launch = new URLSearchParams(location.search)
+const desktopLaunch = readerPlatform.desktop || (onComputer && launch.get('desktop') === '1')
+const splitBook = window.frameElement?.id === 'split-reading-frame' ? launch.get('splitBook') : null
+const canSplit = !readerPlatform.android && !desktopLaunch && !splitBook
+const splitButton = element<HTMLButtonElement>('split-reading')
+const splitClose = element<HTMLButtonElement>('split-reading-close')
+const splitFrame = element<HTMLIFrameElement>('split-reading-frame')
+const splitDivider = element('split-reading-divider')
+const splitLayout = element('local-layout')
+const splitDialog = element<HTMLDialogElement>('split-reading-dialog')
+const splitBooks = element('split-reading-books')
+const splitSubmit = element<HTMLButtonElement>('split-reading-submit')
+let rightBookId: string | undefined
+let splitReaderClosing = false
 const engine = new Worker('/document.js', { type: 'module' })
 let sequence = 0
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
@@ -51,14 +66,51 @@ const database = !readerPlatform.android && new Promise<IDBDatabase>((resolve, r
   request.onerror = () => reject(request.error)
 })
 
+const memoryBooks = new Map<string, Book>()
+function cacheMemoryBook(book: Book) {
+  memoryBooks.delete(book.id)
+  memoryBooks.set(book.id, book)
+  if (memoryBooks.size > 3) {
+    const oldest = memoryBooks.keys().next().value
+    if (oldest) memoryBooks.delete(oldest)
+  }
+}
+
 async function loadBook(id: string) {
   return readerPlatform.loadBook(id, () => loadBrowserBook(id))
 }
 
 async function loadBrowserBook(id: string): Promise<Book | undefined> {
+  const cached = memoryBooks.get(id)
+  if (cached) {
+    cacheMemoryBook(cached)
+    return cached
+  }
+  if (readerPlatform.desktop && onComputer && id.startsWith('pdf-')) {
+    const info = bookshelf.books.find(entry => entry.id === id)
+    if (info) {
+      const streamed: Book = {
+        id: info.id,
+        name: bookFileName(info.name),
+        blocks: [],
+        pdfUrl: new URL('/api/books/' + encodeURIComponent(id) + '?format=pdf', location.origin).href,
+      }
+      cacheMemoryBook(streamed)
+      return streamed
+    }
+  }
   const stored = await loadStoredBook(id)
-  if (!stored) return
+  if (!stored) {
+    if (onComputer && bookshelf.books.some(info => info.id === id)) {
+      const remote = await downloadBook(id)
+      cacheMemoryBook(remote)
+      void storeBook(remote).catch(() => {})
+      return remote
+    }
+    return
+  }
   const { pdfCover, ...book } = stored
+  cacheMemoryBook(book)
   return book
 }
 
@@ -102,6 +154,7 @@ const bookshelf = createBookshelf({
   readLocal, saveLocal, onComputer, currentBookId: () => book?.id, openBook, setBookshelf, showError,
   loadBook, loadStoredBook, storeBook, savePdfCover, processDocument,
   queueUpload: stored => readerSync.queueUpload(stored),
+  onShelfLayoutChange: () => readerSync.scheduleShelfSync(),
   syncBeforeShelfDelete, prepareStoredBookDeletion, closeDeletedBook,
   removeRemoteCopy: id => readerSync.removeRemoteCopy(id),
 })
@@ -133,6 +186,7 @@ async function savePdfCover(id: string, image: Blob) {
 async function syncBeforeShelfDelete(info: BookInfo) {
   // End the running session first so its end time reaches the computer.
   if (book?.id === info.id) endSession()
+  if (rightBookId === info.id) closeSplitReading(false)
   try {
     await readerSync.syncRecord(info.id)
   } catch (error) {
@@ -152,6 +206,7 @@ async function prepareStoredBookDeletion(id: string) {
 }
 
 function closeDeletedBook(info: BookInfo) {
+  if (rightBookId === info.id) closeSplitReading()
   if (readerSync.readLast()?.id === info.id) readerSync.saveLast(null)
   if (book?.id === info.id) {
     endSession()
@@ -167,6 +222,8 @@ function closeDeletedBook(info: BookInfo) {
     searchPanel.hidden = notebookPanel.hidden = true
     settingsPanel.open = searchPanel.open = notebookPanel.open = false
     element('empty').hidden = false
+    closeSplitReading()
+    splitButton.hidden = true
   }
 }
 
@@ -177,6 +234,11 @@ function paintSidebar() {
 
 const viewport = createReaderViewport({
   content, currentBook: () => book, checkpoint, readingActivity, showError, processDocument,
+  onPdfAiAction: onComputer ? (action, text, firstPage, lastPage) => {
+    if (!book) return
+    const pages = firstPage === lastPage ? `第 ${firstPage} 页` : `第 ${firstPage}–${lastPage} 页`
+    aiReader.startChat(action, book.name, text, pages)
+  } : undefined,
   paintMarginNotes: () => readerNotes.paintMarginNotes(),
   marksAt: index => ({ underlines: readerNotes.underlineRanges(index), notes: readerNotes.noteRanges(index) }),
 })
@@ -259,14 +321,14 @@ function applyRemoteRecord(id: string, remote: Record, fromOpen: boolean) {
 }
 
 const readerSync = createReaderSync({
-  onComputer, bookshelf, readLocal, saveLocal, readRecord, applyRemoteRecord,
+  onComputer, trackLastBook: !splitBook, bookshelf, readLocal, saveLocal, readRecord, applyRemoteRecord,
   currentReading: () => book && { id: book.id, positionAt: record.positionAt },
   restoreReadingPosition: () => restorePosition(record.position),
   loadBook, storeBook, openBook, showError,
 })
 
 function checkpoint(trackMove = true) {
-  if (!book || element('local-layout').hidden) return
+  if (!book || splitReaderClosing || element('local-layout').hidden) return
   clearTimeout(scrollTimer)
   const placed = placePosition(record, currentPosition(), liveStart, trackMove ? new Date().toISOString() : undefined)
   if (placed.moved) {
@@ -298,12 +360,14 @@ function endSession(end = Math.min(Date.now(), lastScroll + idleLimit)) {
 }
 
 async function openBook(id: string, refresh = false) {
-  if (!bookshelf.books.some(info => info.id === id)) return false
+  if ((splitBook && id !== splitBook) || !bookshelf.books.some(info => info.id === id)) return false
   const revision = ++openRevision
   if (book?.id === id && !refresh) return true
   const loaded = await loadBook(id)
   if (revision !== openRevision || !bookshelf.books.some(info => info.id === id)) return false
   if (!loaded) throw new Error('找不到文档')
+  const fromRightPane = rightBookId === id
+  if (fromRightPane) closeSplitReading(false)
   endSession()
   readerNotes.closeNoteEditor()
   if (book?.id !== loaded.id) aiReader.endChat()
@@ -319,14 +383,27 @@ async function openBook(id: string, refresh = false) {
   if (readerSync.readLast()?.id !== id) readerSync.saveLast(id)
   readerNotes.resetSelectionMenu()
   viewport.resetSearch()
-  element('title').textContent = book.epub?.title || book.name
+  const displayTitle = book.epub?.title || book.name
+  element('title').textContent = displayTitle
+  if (splitBook) {
+    const splitTitle = element('split-reading-title')
+    splitTitle.textContent = displayTitle
+    splitTitle.title = displayTitle
+    splitTitle.hidden = false
+  }
+  splitButton.hidden = !canSplit
+  readerPlatform.desktopTitle(displayTitle)
   element('empty').hidden = true
-  settingsPanel.hidden = searchPanel.hidden = notebookPanel.hidden = Boolean(book.pdf)
-  if (book.pdf) settingsPanel.open = searchPanel.open = notebookPanel.open = false
+  const isPdf = Boolean(book.pdf || book.pdfUrl)
+  settingsPanel.toggleAttribute('data-pdf', isPdf)
+  settingsPanel.hidden = isPdf && !onComputer
+  searchPanel.hidden = notebookPanel.hidden = isPdf
+  if (isPdf) settingsPanel.open = searchPanel.open = notebookPanel.open = false
   viewport.mount(book, record.position, record.notes.some(note => note.free))
   paintSidebar()
   bookshelf.showOpenedBook(id, refresh)
-  if (onComputer || readerPlatform.android) {
+  if (rightBookId) saveSplitReading()
+  if (onComputer || readerPlatform.android || fromRightPane) {
     const hidden = element('local-layout').hidden
     const opening = openingRecordView = {
       id, position: hidden ? record.position : currentPosition(), pending: true, moved: false, needsRestore: hidden,
@@ -381,28 +458,261 @@ const bookshelves = document.querySelectorAll<HTMLElement>('.bookshelf')
 const readingViews = document.querySelectorAll<HTMLElement>('.source-layout > main')
 const libraryButton = element<HTMLButtonElement>('library')
 const readingPanels = document.querySelectorAll<HTMLDetailsElement>('details[name="reader-panels"]')
+
+type SplitReading = { left: string; right: string; leftPercent: number }
+function saveSplitReading() {
+  saveLocal('splitReading', book && rightBookId
+    ? { left: book.id, right: rightBookId, leftPercent: splitLeftPercent }
+    : null)
+}
+
+function closeSplitReading(sync = true) {
+  const id = rightBookId
+  if (!id) return
+  splitFrame.contentWindow?.dispatchEvent(new Event('reader:close-split'))
+  rightBookId = undefined
+  splitFrame.hidden = true
+  splitDivider.hidden = true
+  splitFrame.contentWindow?.location.replace('about:blank')
+  splitClose.hidden = true
+  splitButton.textContent = '并排阅读'
+  saveSplitReading()
+  if (sync) void readerSync.syncRecord(id).catch(error => {
+    if (onComputer) showError(error)
+  })
+}
+
+function openSplitReading(id: string) {
+  closeSplitReading()
+  rightBookId = id
+  const url = new URL('/', location.origin)
+  url.searchParams.set('splitBook', id)
+  splitFrame.contentWindow?.location.replace(url.href)
+  splitFrame.hidden = splitClose.hidden = splitDivider.hidden = false
+  splitButton.textContent = '更换右侧'
+  saveSplitReading()
+}
+
+splitButton.onclick = () => {
+  if (!book) return
+  setBookshelf(false)
+  const options = bookshelf.books.filter(info => info.id !== book?.id)
+  const groups = projectShelfGroups(bookshelf.shelfLayout)
+  const folders = new Map(groups.map(group => {
+    const folder = document.createElement('details')
+    const title = document.createElement('summary')
+    title.textContent = group.name
+    folder.append(title)
+    return [group.id, folder] as const
+  }))
+  splitBooks.replaceChildren()
+  for (const group of groups) {
+    const parent = folders.get(group.parentId ?? '') ?? splitBooks
+    parent.append(folders.get(group.id)!)
+  }
+  for (const info of options) {
+    const label = document.createElement('label')
+    const choice = document.createElement('input')
+    choice.type = 'radio'
+    choice.name = 'split-reading-book'
+    choice.value = info.id
+    label.append(choice, bookDisplayName(info.name))
+    const folder = folders.get(info.groupId ?? '') ?? splitBooks
+    folder.append(label)
+  }
+  element('split-reading-empty').hidden = options.length > 0
+  splitBooks.hidden = !options.length
+  splitSubmit.disabled = true
+  splitDialog.returnValue = ''
+  splitDialog.showModal()
+}
+splitBooks.onchange = () => { splitSubmit.disabled = false }
+splitDialog.addEventListener('close', () => {
+  const id = splitBooks.querySelector<HTMLInputElement>('input:checked')?.value
+  if (splitDialog.returnValue !== 'open' || !book || !id || id === book.id || id === rightBookId ||
+      !bookshelf.books.some(info => info.id === id)) return
+  openSplitReading(id)
+})
+const splitHeading = element('split-reading-heading')
+let splitDrag: { pointer: number; x: number; y: number } | undefined
+function positionSplitDialog(left: number, top: number) {
+  const { width, height } = splitDialog.getBoundingClientRect()
+  splitDialog.style.left = Math.max(0, Math.min(left, document.documentElement.clientWidth - width)) + 'px'
+  splitDialog.style.top = Math.max(0, Math.min(top, document.documentElement.clientHeight - height)) + 'px'
+}
+splitHeading.onpointerdown = event => {
+  if (!event.isPrimary || event.button !== 0) return
+  const { left, top } = splitDialog.getBoundingClientRect()
+  splitDrag = { pointer: event.pointerId, x: event.clientX - left, y: event.clientY - top }
+  splitHeading.setPointerCapture(event.pointerId)
+}
+window.addEventListener('pointermove', event => {
+  if (splitDrag?.pointer !== event.pointerId) return
+  positionSplitDialog(event.clientX - splitDrag.x, event.clientY - splitDrag.y)
+})
+function endSplitDrag(event: PointerEvent) {
+  if (splitDrag?.pointer === event.pointerId) splitDrag = undefined
+}
+window.addEventListener('pointerup', endSplitDrag)
+window.addEventListener('pointercancel', endSplitDrag)
+function keepSplitDialogInView() {
+  if (!splitDialog.open || !splitDialog.style.left) return
+  positionSplitDialog(parseFloat(splitDialog.style.left), parseFloat(splitDialog.style.top))
+}
+new ResizeObserver(keepSplitDialogInView).observe(splitDialog)
+window.addEventListener('resize', keepSplitDialogInView)
+splitClose.onclick = () => {
+  closeSplitReading()
+  splitButton.focus()
+}
+let splitLeftPercent = 50
+let splitResizePointer: number | undefined
+function resizeSplit(percent: number) {
+  splitLeftPercent = Math.max(20, Math.min(80, Math.round(percent)))
+  splitLayout.style.setProperty('--split-left', splitLeftPercent + 'fr')
+  splitLayout.style.setProperty('--split-right', (100 - splitLeftPercent) + 'fr')
+  splitDivider.setAttribute('aria-valuenow', String(splitLeftPercent))
+}
+splitDivider.onpointerdown = event => {
+  if (!event.isPrimary || event.button !== 0) return
+  splitResizePointer = event.pointerId
+  splitDivider.setPointerCapture(event.pointerId)
+  splitLayout.dataset.splitResizing = ''
+}
+window.addEventListener('pointermove', event => {
+  if (event.pointerId !== splitResizePointer || splitDivider.hidden) return
+  const { left, width } = splitLayout.getBoundingClientRect()
+  const dividerWidth = splitDivider.offsetWidth
+  resizeSplit(100 * (event.clientX - left - dividerWidth / 2) / (width - dividerWidth))
+})
+function endSplitResize(event: PointerEvent) {
+  if (event.pointerId !== splitResizePointer) return
+  splitResizePointer = undefined
+  delete splitLayout.dataset.splitResizing
+  if (rightBookId) saveSplitReading()
+}
+window.addEventListener('pointerup', endSplitResize)
+window.addEventListener('pointercancel', endSplitResize)
+splitDivider.onlostpointercapture = endSplitResize
+splitDivider.onkeydown = event => {
+  if (event.key === 'ArrowLeft') resizeSplit(splitLeftPercent - 5)
+  else if (event.key === 'ArrowRight') resizeSplit(splitLeftPercent + 5)
+  else if (event.key === 'Home') resizeSplit(20)
+  else if (event.key === 'End') resizeSplit(80)
+  else return
+  event.preventDefault()
+  saveSplitReading()
+}
+
 function setBookshelf(expanded: boolean) {
   if (expanded) {
     for (const panel of readingPanels) panel.open = false
   }
   if (bookshelves[0].hidden === !expanded) return
-  if (!expanded) bookshelf.finishShelfSelectionBox()
+  if (!expanded) {
+    bookshelf.finishShelfSelectionBox()
+    bookshelf.finishFolderTransition()
+  }
   const focusWasOnShelf = Array.from(bookshelves).some(shelf => shelf.contains(document.activeElement))
+  if (expanded) bookshelf.refreshRecentOrder()
   for (const shelf of bookshelves) shelf.hidden = !expanded
   for (const view of readingViews) view.inert = expanded
+  splitFrame.inert = expanded
+  splitDivider.inert = expanded
   if (!expanded && focusWasOnShelf) libraryButton.focus()
   libraryButton.setAttribute('aria-expanded', String(expanded))
+  if (expanded && onComputer) void readerSync.syncShelf().catch(showError)
 }
 let leavingAndroidReader = false
+let leavingDesktopReader = false
+
+async function flushDesktopSession() {
+  const currentId = book?.id
+  endSession()
+  if (!currentId) return
+  readerSync.cancelScheduledSync(currentId)
+  await Promise.allSettled([
+    readerSync.syncRecord(currentId),
+    readerSync.syncLast(),
+  ])
+}
+
+function clearDesktopView() {
+  for (const panel of readingPanels) {
+    panel.open = false
+    panel.hidden = true
+  }
+  readerNotes.closeNoteEditor()
+  readerNotes.resetSelectionMenu()
+  viewport.closePdf()
+  content.hidden = true
+  content.replaceChildren()
+  element('margin-notes').hidden = true
+  element('go-back').hidden = true
+  element('title').textContent = ''
+  status.textContent = ''
+  const empty = element('empty')
+  empty.textContent = '正在打开…'
+  empty.hidden = false
+}
+
+async function openDesktopBook(bookId: string) {
+  if (!bookId) return false
+  setBookshelf(false)
+  for (const panel of readingPanels) panel.open = false
+  if (book?.id === bookId) {
+    readerPlatform.desktopTitle(book.epub?.title || book.name)
+    if (onComputer) void readerSync.syncRecord(bookId, true).catch(() => {})
+    return true
+  }
+  const previousBook = book
+  book = undefined
+  aiReader.endChat()
+  clearDesktopView()
+  if (previousBook) {
+    book = previousBook
+    await flushDesktopSession()
+    book = undefined
+  }
+  if (!bookshelf.books.some(info => info.id === bookId)) {
+    const remote = (await listRemote()).filter(entry => entry.id === bookId)
+    if (remote.length) bookshelf.receiveMissingBooks(remote)
+  }
+  const opened = await openBook(bookId)
+  if (!opened) throw new Error('找不到文档')
+  return true
+}
+
+async function leaveDesktopReader() {
+  try {
+    await flushDesktopSession()
+  } finally {
+    readerPlatform.desktopLeft()
+  }
+}
+
 libraryButton.onclick = () => {
   if (readerPlatform.android) {
     leavingAndroidReader = true
     endSession()
     if (book) readerSync.cancelScheduledSync(book.id)
     readerPlatform.close()
+  } else if (readerPlatform.desktop) {
+    if (leavingDesktopReader) return
+    leavingDesktopReader = true
+    void flushDesktopSession().finally(() => {
+      leavingDesktopReader = false
+      book = undefined
+      aiReader.endChat()
+      readerPlatform.desktopClose()
+      clearDesktopView()
+    })
   } else setBookshelf(bookshelves[0].hidden)
 }
-window.addEventListener('reader:open-library', () => setBookshelf(true))
+window.addEventListener('reader:open-library', () => {
+  if (readerPlatform.desktop) libraryButton.click()
+  else setBookshelf(true)
+})
 window.addEventListener('reader:close-library', () => setBookshelf(false))
 for (const panel of readingPanels) {
   panel.addEventListener('toggle', () => {
@@ -415,7 +725,10 @@ const applyReaderPreferences = setupReaderControls({
   restorePosition, layoutMarginNotes: () => readerNotes.layoutMarginNotes(),
 })
 
-window.addEventListener('reader:leave-local', () => endSession())
+window.addEventListener('reader:leave-local', () => {
+  bookshelf.finishFolderTransition()
+  endSession()
+})
 window.addEventListener('reader:enter-local', () => {
   const opening = openingRecordView
   if (opening?.needsRestore && book?.id === opening.id) {
@@ -425,6 +738,13 @@ window.addEventListener('reader:enter-local', () => {
   } else readingBlocks.showViewport()
 })
 window.addEventListener('pagehide', () => endSession())
+if (splitBook) {
+  libraryButton.hidden = true
+  window.addEventListener('reader:close-split', () => {
+    endSession()
+    splitReaderClosing = true
+  })
+}
 document.addEventListener('click', event => {
   const path = event.composedPath()
   for (const panel of document.querySelectorAll<HTMLDetailsElement>('details[name="reader-panels"][open]')) {
@@ -433,8 +753,10 @@ document.addEventListener('click', event => {
 }, { capture: true })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) checkpoint()
-  else if (onComputer && book) void catchUp(book.id).catch(showError)
-  else if (readerPlatform.android && book) void readerSync.syncRecord(book.id, true).catch(() => {})
+  else if (onComputer && book) {
+    if (splitBook) void readerSync.syncRecord(book.id).catch(showError)
+    else void catchUp(book.id).catch(showError)
+  } else if (readerPlatform.android && book) void readerSync.syncRecord(book.id, true).catch(() => {})
 })
 
 // Back at the computer: pick up what the phone read meanwhile, before a scroll here stamps an old position as new.
@@ -485,10 +807,35 @@ if (readerPlatform.android) {
     if (viewport.closeEpubNote()) return
     else if (selectionActions.matches(':popover-open')) readerNotes.resetSelectionMenu()
     else if (readerNotes.editing) readerNotes.closeNoteEditor()
-    else if (!viewport.goBackIfAvailable()) libraryButton.click()
+    else if (!viewport.hasReturnPoint()) libraryButton.click()
   })
 } else if (onComputer) {
   element('phone-connection-info').hidden = false
+  if (readerPlatform.desktop) {
+    libraryButton.textContent = '‹ 书架'
+    libraryButton.title = '返回书架'
+    libraryButton.removeAttribute('aria-expanded')
+    libraryButton.removeAttribute('aria-controls')
+    element('empty').textContent = '正在打开…'
+    const hostWindow = window as Window & {
+      __readtrailDesktopOpenBook?: (bookId: string) => Promise<boolean>
+      __readtrailDesktopLeave?: () => Promise<void>
+    }
+    hostWindow.__readtrailDesktopOpenBook = (bookId: string) =>
+      openDesktopBook(bookId).catch(error => {
+        showError(error)
+        return false
+      })
+    hostWindow.__readtrailDesktopLeave = () => leaveDesktopReader()
+  }
+  // While the shelf is visible, pick up Android edits even if this window stays open.
+  const refreshShelf = () => {
+    if (!document.hidden && !bookshelves[0].hidden && !element('local-layout').hidden) {
+      void readerSync.syncShelf().catch(() => {})
+    }
+  }
+  window.addEventListener('focus', refreshShelf)
+  window.setInterval(refreshShelf, 10_000)
 } else {
   element('sync-bar').hidden = false
   bookshelf.hideImportControls()
@@ -505,9 +852,48 @@ void (async () => {
     readerPlatform.ready()
     return
   }
+  if (splitBook) {
+    if (!await openBook(splitBook)) throw new Error('找不到文档')
+    return
+  }
+  const requestedBook = onComputer ? launch.get('book') : null
+  const requestedShelf = onComputer && launch.get('shelf') === '1'
+  if (desktopLaunch) {
+    try {
+      if (requestedBook) {
+        await openDesktopBook(requestedBook)
+      } else if (onComputer) {
+        void listRemote().then(remote => {
+          if (remote.length) bookshelf.receiveMissingBooks(remote)
+        }).catch(() => {})
+      }
+    } finally {
+      readerPlatform.desktopReady()
+    }
+    return
+  }
+  if (requestedBook || requestedShelf) {
+    if (requestedShelf) setBookshelf(true)
+    if (requestedShelf || !bookshelf.books.some(info => info.id === requestedBook)) {
+      bookshelf.receiveMissingBooks((await listRemote()).filter(entry => requestedShelf || entry.id === requestedBook))
+    }
+    if (requestedBook && !requestedShelf && !await openBook(requestedBook)) throw new Error('找不到文档')
+    if (requestedShelf) await readerSync.syncShelf().catch(showError)
+    return
+  }
   if (onComputer) await readerSync.syncLast().catch(showError)
   const last = readerSync.readLast()
-  if (last) await openBook(last.id).catch(showError)
+  const split = canSplit ? readLocal<SplitReading | null>('splitReading', null) : null
+  const restored = split && split.left !== split.right &&
+    bookshelf.books.some(info => info.id === split.right) &&
+    await openBook(split.left).catch(error => { showError(error); return false })
+  if (split && restored) {
+    if (Number.isFinite(split.leftPercent)) resizeSplit(split.leftPercent)
+    openSplitReading(split.right)
+  } else {
+    if (split) saveSplitReading()
+    if (last) await openBook(last.id).catch(showError)
+  }
   if (onComputer) await readerSync.syncAll().catch(showError)
 })().catch(error => {
   if (readerPlatform.android) readerPlatform.failed()

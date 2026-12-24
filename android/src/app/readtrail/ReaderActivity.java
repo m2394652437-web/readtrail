@@ -72,7 +72,7 @@ public class ReaderActivity extends Activity {
     private static final Pattern INLINE =
         Pattern.compile("(`)([^`]+)\\1|(\\*\\*|__)(?=\\S)(.+?)(?<=\\S)\\3|(\\*)(?=\\S)([^*]+?)(?<=\\S)\\5");
     private static final Pattern RGB = Pattern.compile("^rgba?\\((\\d+), (\\d+), (\\d+)");
-    private static final int NOTE = 1, UNDERLINE = 2, ERASE = 3, COPY = 4;
+    private static final int NOTE = 1, UNDERLINE = 2, ERASE = 3, COPY = 4, VOCAB = 5;
 
     private Ui ui;
     private Store store;
@@ -219,6 +219,7 @@ public class ReaderActivity extends Activity {
         selectionBar.setBackgroundColor(ui.surface);
         selectionBar.setVisibility(View.GONE);
         selectionBar.addView(barButton("做笔记", view -> act(NOTE)));
+        selectionBar.addView(barButton("生词", view -> act(VOCAB)));
         selectionBar.addView(barButton("画线", view -> act(UNDERLINE)));
         eraseButton = barButton("删除画线", view -> act(ERASE));
         selectionBar.addView(eraseButton);
@@ -1063,8 +1064,8 @@ public class ReaderActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (selection != null) select(null);
+        // Only the reader toolbar returns to a saved reading position.
         else if (returns.isEmpty()) super.onBackPressed();
-        else goBack();
     }
 
     private int underline() {
@@ -1359,10 +1360,12 @@ public class ReaderActivity extends Activity {
     }
 
     private void act(int action) {
+        int[][] current = selection;
         JSONObject excerpt = excerpt();
         select(null);
         if (excerpt == null) return;
         if (action == NOTE) editNote(excerpt, null);
+        else if (action == VOCAB) addVocab(excerpt, current);
         else if (action == UNDERLINE) {
             JSONObject note = new JSONObject();
             Records.put(note, "text", "");
@@ -1375,6 +1378,66 @@ public class ReaderActivity extends Activity {
             ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
                 .setPrimaryClip(android.content.ClipData.newPlainText("阅迹", excerpt.optString("text")));
         }
+    }
+
+    private void addVocab(JSONObject excerpt, int[][] range) {
+        int blockIndex = range != null ? range[0][0] : 0;
+        int startOff = range != null ? range[0][1] : 0;
+        int endOff = (range != null && range[1][0] == blockIndex) ? range[1][1]
+            : (blockIndex >= 0 && blockIndex < texts.length ? texts[blockIndex].length() : startOff);
+        String paragraph = (blockIndex >= 0 && blockIndex < texts.length) ? texts[blockIndex] : "";
+        String context = Vocab.extractContextSentence(paragraph, startOff, endOff, 280);
+        String initialTerm = excerpt.optString("text").trim();
+        int docStart = (blockIndex >= 0 && blockIndex < offsets.length) ? offsets[blockIndex] + startOff : 0;
+        int docEnd = (range != null && range[1][0] >= 0 && range[1][0] < offsets.length)
+            ? offsets[range[1][0]] + range[1][1] : docStart + initialTerm.length();
+
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0);
+        EditText termInput = new EditText(this);
+        termInput.setHint("单词 / 词组 / 句子");
+        termInput.setText(initialTerm);
+        EditText defInput = new EditText(this);
+        defInput.setHint("释义（可留空）");
+        defInput.setMinLines(2);
+        defInput.setGravity(Gravity.TOP | Gravity.START);
+        EditText ctxInput = new EditText(this);
+        ctxInput.setHint("上下文例句");
+        ctxInput.setMinLines(2);
+        ctxInput.setGravity(Gravity.TOP | Gravity.START);
+        ctxInput.setText(context);
+        form.addView(termInput);
+        form.addView(defInput);
+        form.addView(ctxInput);
+        ui.dialog()
+            .setTitle("加入单词本")
+            .setView(form)
+            .setPositiveButton("保存", (dialog, which) -> {
+                String term = termInput.getText().toString().trim();
+                if (term.isEmpty()) return;
+                JSONObject entry = new JSONObject();
+                Records.put(entry, "bookId", id);
+                Records.put(entry, "bookTitle", title != null ? title.getText().toString() : id);
+                Records.put(entry, "blockIndex", blockIndex);
+                Records.put(entry, "startOffset", startOff);
+                Records.put(entry, "endOffset", Math.max(startOff, endOff));
+                Records.put(entry, "docStart", docStart);
+                Records.put(entry, "docEnd", Math.max(docStart, docEnd));
+                Records.put(entry, "chapter", -1);
+                Records.put(entry, "term", term);
+                Records.put(entry, "definition", defInput.getText().toString());
+                Records.put(entry, "context", ctxInput.getText().toString());
+                Records.put(entry, "mastered", false);
+                Ui.WORK.execute(() -> {
+                    try {
+                        store.saveVocab(Vocab.addOrReplace(store.readVocab(), entry));
+                        sync.syncVocabAsync(null);
+                    } catch (Exception ignored) {}
+                });
+            })
+            .setNegativeButton("取消", null)
+            .show();
     }
 
     // Puts each handle under its end of the selection, or hides it while that end is off screen.
@@ -1627,7 +1690,7 @@ public class ReaderActivity extends Activity {
         store.saveLast(last);
     }
 
-    // Writes go through the one WORK thread, after any sync already queued, so the file never tears.
+    // Writes and sync merges go through the one WORK thread, so the file never tears.
     private void save() {
         String text = (session != null && !qualifies(session)
             ? copyWithout(session.optString("start")) : record).toString();
@@ -1652,29 +1715,21 @@ public class ReaderActivity extends Activity {
 
     // Picks up what other devices did while this one was away; failures just mean not at home.
     private void catchUp() {
-        Ui.WORK.execute(() -> {
-            try {
-                sync.syncRecord(id);
-            } catch (Sync.Failure | IOException away) {
-                return;
-            }
-            JSONObject synced = store.readRecord(id);
-            Ui.MAIN.post(() -> {
-                if (isDestroyed()) return;
-                boolean moved = synced.optString("positionAt").compareTo(record.optString("positionAt")) > 0;
-                record = Records.merge(record, synced);
-                if (session != null) {
-                    JSONObject same = null;
-                    for (JSONObject item : Records.objects(record.optJSONArray("sessions"))) {
-                        if (item.optString("start").equals(session.optString("start"))) same = item;
-                    }
-                    if (same != null) session = same;
-                    else record.optJSONArray("sessions").put(session);
+        sync.syncReading(id, false, synced -> {
+            if (isDestroyed()) return;
+            boolean moved = synced.optString("positionAt").compareTo(record.optString("positionAt")) > 0;
+            record = Records.merge(record, synced);
+            if (session != null) {
+                JSONObject same = null;
+                for (JSONObject item : Records.objects(record.optJSONArray("sessions"))) {
+                    if (item.optString("start").equals(session.optString("start"))) same = item;
                 }
-                rendered = new Rendered[texts.length];
-                adapter.notifyDataSetChanged();
-                if (moved) list.setSelection(clamp(record.optJSONObject("position").optInt("block")));
-            });
+                if (same != null) session = same;
+                else record.optJSONArray("sessions").put(session);
+            }
+            rendered = new Rendered[texts.length];
+            adapter.notifyDataSetChanged();
+            if (moved) list.setSelection(clamp(record.optJSONObject("position").optInt("block")));
         });
     }
 
@@ -1689,13 +1744,6 @@ public class ReaderActivity extends Activity {
         super.onPause();
         if (record == null) return;
         endSession(lastInput + IDLE);
-        Ui.WORK.execute(() -> {
-            try {
-                sync.syncRecord(id);
-                sync.syncLast();
-            } catch (Sync.Failure | IOException away) {
-                // Not on the home Wi-Fi; the next sync sends it.
-            }
-        });
+        sync.syncReading(id, true, null);
     }
 }

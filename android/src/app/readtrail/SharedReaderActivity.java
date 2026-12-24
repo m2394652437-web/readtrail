@@ -5,7 +5,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -14,7 +16,9 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +26,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -37,13 +43,19 @@ public class SharedReaderActivity extends Activity {
     }
     private static final String POLICY = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         + "connect-src 'self'; worker-src 'self'; img-src 'self' blob: data:; frame-src 'none'; form-action 'none'; base-uri 'none'";
+    private static final Pattern PDF_RANGE = Pattern.compile("bytes=([0-9]{1,18})-([0-9]{1,18})");
+    private static final String PDF_ASSET = "/pdfjs/\\d+\\.\\d+\\.\\d+/";
+    private static final String PDF_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+        + "style-src 'self'; connect-src 'self' blob: data:; worker-src 'self' blob:; "
+        + "img-src 'self' blob: data:; media-src blob:; font-src 'self' data:; form-action 'none'; base-uri 'none'";
 
     private WebView view;
     private Store store;
     private Sync sync;
     private String id;
+    private boolean pdfBook;
     private volatile JSONArray imageMetadata = new JSONArray();
-    private boolean nativeFallback;
+    private boolean readerFailureHandled;
     private boolean ready;
 
     @Override
@@ -61,10 +73,12 @@ public class SharedReaderActivity extends Activity {
             finish();
             return;
         }
+        pdfBook = id.startsWith("pdf-");
 
         view = new WebView(this);
         WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(pdfBook);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setBlockNetworkLoads(true);
@@ -84,7 +98,17 @@ public class SharedReaderActivity extends Activity {
                 // package-reader.mjs copies every src file, so any such name may be a module.
                 String mime = path != null && path.matches("/[a-z0-9-]+\\.js") ? "text/javascript" : ASSETS.get(path);
                 if (mime != null) {
+                    if (pdfBook && "/index.html".equals(path)) {
+                        String policy = POLICY.replace("frame-src 'none'", "frame-src " + ORIGIN + "/pdfjs/");
+                        return response(mime, getAssets().open("reader" + path), policy);
+                    }
                     return response(mime, getAssets().open("reader" + path));
+                }
+                if (pdfBook && "/reader-data/pdf".equals(path)) {
+                    return pdfResponse(store.pdf(id), request.getRequestHeaders());
+                }
+                if (pdfBook && path != null && path.matches(PDF_ASSET + "(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*")) {
+                    return response(pdfMime(path), getAssets().open("reader" + path), PDF_POLICY);
                 }
                 if ("/reader-data/book".equals(path)) {
                     String text = Store.read(store.book(id));
@@ -111,6 +135,7 @@ public class SharedReaderActivity extends Activity {
         @Override public boolean shouldOverrideUrlLoading(WebView source, WebResourceRequest request) {
             Uri url = request.getUrl();
             if (request.isForMainFrame() && local(url) && "/index.html".equals(url.getEncodedPath())) return false;
+            if (!request.isForMainFrame() && pdfBook && pdfViewer(url)) return false;
             if (request.isForMainFrame() && request.hasGesture() && !local(url)
                     && ("https".equals(url.getScheme()) || "http".equals(url.getScheme()))) {
                 try {
@@ -121,26 +146,127 @@ public class SharedReaderActivity extends Activity {
         }
 
         @Override public void onReceivedError(WebView source, WebResourceRequest request, WebResourceError error) {
-            if (request.isForMainFrame()) openNativeReader();
+            if (request.isForMainFrame() || (pdfBook && pdfViewer(request.getUrl()))) handleReaderFailure();
         }
 
-        @Override public void onPageFinished(WebView source, String url) {
-            if (!PAGE.equals(url)) return;
-            source.evaluateJavascript("typeof HTMLElement.prototype.showPopover === 'function'"
-                + " && typeof HTMLDialogElement.prototype.showModal === 'function'", supported -> {
-                if (!"true".equals(supported)) openNativeReader();
-            });
+        @Override public void onReceivedHttpError(WebView source, WebResourceRequest request, WebResourceResponse response) {
+            if (pdfBook && pdfViewer(request.getUrl())) handleReaderFailure();
         }
+
+        @Override public boolean onRenderProcessGone(WebView source, RenderProcessGoneDetail detail) {
+            if (source.getParent() instanceof ViewGroup) ((ViewGroup) source.getParent()).removeView(source);
+            if (view == source) {
+                view = null;
+                ready = false;
+            }
+            source.destroy();
+            handleReaderFailure();
+            return true;
+        }
+
     }
 
     private static boolean local(Uri uri) {
         return "https".equals(uri.getScheme()) && "reader.readtrail.invalid".equals(uri.getEncodedAuthority());
     }
 
+    private static boolean pdfViewer(Uri uri) {
+        String path = uri.getEncodedPath();
+        return local(uri) && path != null && path.matches(PDF_ASSET + "web/viewer\\.html");
+    }
+
+    private static String pdfMime(String path) {
+        switch (path.substring(path.lastIndexOf('.') + 1)) {
+            case "html": return "text/html";
+            case "mjs":
+            case "js": return "text/javascript";
+            case "css": return "text/css";
+            case "svg": return "image/svg+xml";
+            case "gif": return "image/gif";
+            case "json": return "application/json";
+            case "ftl": return "text/plain";
+            case "wasm": return "application/wasm";
+            case "ttf": return "font/ttf";
+            default: return "application/octet-stream";
+        }
+    }
+
+    private static WebResourceResponse pdfResponse(File file, Map<String, String> requestHeaders) throws IOException {
+        if (!file.isFile()) return unavailable();
+        long size = file.length();
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Accept-Ranges", "bytes");
+        headers.put("Cache-Control", "no-store");
+        for (Map.Entry<String, String> header : requestHeaders.entrySet()) {
+            if (!"Range".equalsIgnoreCase(header.getKey())) continue;
+            Matcher range = PDF_RANGE.matcher(header.getValue());
+            if (range.matches()) {
+                long start = Long.parseLong(range.group(1));
+                long end = Math.min(Long.parseLong(range.group(2)), size - 1);
+                if (start <= end) {
+                    long length = end - start + 1;
+                    headers.put("Content-Range", "bytes " + start + "-" + end + "/" + size);
+                    headers.put("Content-Length", Long.toString(length));
+                    return new WebResourceResponse("application/pdf", null, 206, "Partial Content", headers,
+                        new PdfRangeInputStream(file, start, length));
+                }
+            }
+            headers.put("Content-Range", "bytes */" + size);
+            return new WebResourceResponse("text/plain", "UTF-8", 416, "Range Not Satisfiable", headers,
+                new ByteArrayInputStream(new byte[0]));
+        }
+        headers.put("Content-Length", Long.toString(size));
+        return new WebResourceResponse("application/pdf", null, 200, "OK", headers, new FileInputStream(file));
+    }
+
+    private static final class PdfRangeInputStream extends FilterInputStream {
+        private long remaining;
+
+        PdfRangeInputStream(File file, long start, long length) throws IOException {
+            super(new FileInputStream(file));
+            try {
+                ((FileInputStream) in).getChannel().position(start);
+            } catch (IOException error) {
+                close();
+                throw error;
+            }
+            remaining = length;
+        }
+
+        @Override public int read() throws IOException {
+            if (remaining == 0) return -1;
+            int value = in.read();
+            if (value >= 0) remaining--;
+            return value;
+        }
+
+        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+            if (length == 0) return 0;
+            if (remaining == 0) return -1;
+            int count = in.read(bytes, offset, (int) Math.min(length, remaining));
+            if (count > 0) remaining -= count;
+            return count;
+        }
+
+        @Override public long skip(long count) throws IOException {
+            long skipped = in.skip(Math.max(0, Math.min(count, remaining)));
+            remaining -= skipped;
+            return skipped;
+        }
+
+        @Override public int available() throws IOException {
+            return (int) Math.min(in.available(), remaining);
+        }
+    }
+
     private static WebResourceResponse response(String mime, InputStream data) {
+        return response(mime, data, POLICY);
+    }
+
+    private static WebResourceResponse response(String mime, InputStream data, String policy) {
         String charset = mime.startsWith("text/") || "application/json".equals(mime) ? "UTF-8" : null;
         Map<String, String> headers = new HashMap<>();
-        headers.put("Content-Security-Policy", POLICY);
+        headers.put("Content-Security-Policy", policy);
         headers.put("X-Content-Type-Options", "nosniff");
         return new WebResourceResponse(mime, charset, 200, "OK", headers, data);
     }
@@ -157,10 +283,14 @@ public class SharedReaderActivity extends Activity {
         }
     }
 
-    private void openNativeReader() {
-        if (nativeFallback || isFinishing() || isDestroyed()) return;
-        nativeFallback = true;
-        startActivity(new Intent(this, ReaderActivity.class).putExtra("id", id));
+    static Class<? extends Activity> nativeReader(String id) {
+        return id.startsWith("pdf-") ? PdfReaderActivity.class : ReaderActivity.class;
+    }
+
+    private void handleReaderFailure() {
+        if (readerFailureHandled || isFinishing() || isDestroyed()) return;
+        readerFailureHandled = true;
+        startActivity(new Intent(this, nativeReader(id)).putExtra("id", id));
         finish();
     }
 
@@ -226,7 +356,7 @@ public class SharedReaderActivity extends Activity {
         }
 
         @JavascriptInterface public void syncRecord(int request, String json) {
-            Ui.WORK.execute(() -> {
+            Ui.READER_SYNC.execute(() -> {
                 JSONObject remote = null;
                 try {
                     remote = sync.exchangeRecord(id, Records.normalize(new JSONObject(json)));
@@ -239,7 +369,7 @@ public class SharedReaderActivity extends Activity {
         }
 
         @JavascriptInterface public void syncLast() {
-            Ui.WORK.execute(() -> {
+            Ui.READER_SYNC.execute(() -> {
                 try {
                     sync.syncLast();
                 } catch (Sync.Failure offline) {}
@@ -247,16 +377,11 @@ public class SharedReaderActivity extends Activity {
         }
 
         @JavascriptInterface public void close() {
-            Ui.WORK.execute(() -> {
-                try {
-                    sync.syncRecord(id);
-                    sync.syncLast();
-                } catch (Sync.Failure | IOException offline) {}
-            });
+            sync.syncReading(id, true, null);
             Ui.MAIN.post(SharedReaderActivity.this::finish);
         }
         @JavascriptInterface public void ready() { Ui.MAIN.post(() -> ready = true); }
-        @JavascriptInterface public void failed() { Ui.MAIN.post(SharedReaderActivity.this::openNativeReader); }
+        @JavascriptInterface public void failed() { Ui.MAIN.post(SharedReaderActivity.this::handleReaderFailure); }
     }
 
     private static String jsonString(String json) throws JSONException {

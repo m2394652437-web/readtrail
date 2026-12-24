@@ -9,15 +9,32 @@ sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
 tools=$sdk/build-tools/35.0.0
 jar=$sdk/platforms/android-35/android.jar
 out=build
+deps=$out/deps
+zxing=$deps/zxing-core-3.5.4.jar
+zxing_url=https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar
+zxing_sha256=71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13
 
-rm -rf "$out"
+mkdir -p "$deps"
+if [[ ! -f $zxing ]]; then
+  download=$(mktemp "$deps/zxing.XXXXXX")
+  trap 'rm -f "$download"' EXIT
+  curl --fail --silent --show-error --location "$zxing_url" --output "$download"
+  printf '%s  %s\n' "$zxing_sha256" "$download" | sha256sum --check --status
+  mv "$download" "$zxing"
+  trap - EXIT
+fi
+printf '%s  %s\n' "$zxing_sha256" "$zxing" | sha256sum --check
+
+rm -rf "$out/classes" "$out/assets"
+rm -f "$out"/classes*.dex "$out/unsigned.apk" "$out/aligned.apk"
 mkdir -p "$out/classes"
 
 node --disable-warning=ExperimentalWarning package-reader.mjs "$out/assets/reader"
 
 "$tools/aapt2" link -A "$out/assets" -o "$out/unsigned.apk" -I "$jar" --manifest AndroidManifest.xml
-javac --release 11 -classpath "$jar" -d "$out/classes" src/app/readtrail/*.java
-"$tools/d8" --lib "$jar" --min-api 29 --output "$out" $(find "$out/classes" -name '*.class')
+javac --release 11 -classpath "$jar:$zxing" -d "$out/classes" src/app/readtrail/*.java
+mapfile -d '' classes < <(find "$out/classes" -name '*.class' -print0)
+"$tools/d8" --lib "$jar" --min-api 29 --output "$out" "${classes[@]}" "$zxing"
 zip -qj "$out/unsigned.apk" "$out/classes.dex"
 "$tools/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"
 

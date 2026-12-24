@@ -5073,7 +5073,7 @@ function getVisibleElements({
       if (viewBottom >= bottom) {
         lastEdge = viewBottom;
       }
-    } else if ((horizontal ? currentWidth : currentHeight) > lastEdge) {
+    } else if (horizontal && rtl ? viewRight <= left : (horizontal ? currentWidth : currentHeight) > lastEdge) {
       break;
     }
     if (viewBottom <= top || currentHeight >= bottom || viewRight <= left || currentWidth >= right) {
@@ -20549,17 +20549,6 @@ class PDFViewer {
       viewer.append(pageView.div);
       state.pages.push(pageView);
     } else {
-      const pageIndexSet = new Set(),
-        parity = this._spreadMode - 1;
-      if (parity === -1) {
-        pageIndexSet.add(pageNumber - 1);
-      } else if (pageNumber % 2 !== parity) {
-        pageIndexSet.add(pageNumber - 1);
-        pageIndexSet.add(pageNumber);
-      } else {
-        pageIndexSet.add(pageNumber - 2);
-        pageIndexSet.add(pageNumber - 1);
-      }
       const spread = document.createElement("div");
       spread.className = "spread";
       if (this.isInPresentationMode) {
@@ -20567,11 +20556,7 @@ class PDFViewer {
         dummyPage.className = "dummyPage";
         spread.append(dummyPage);
       }
-      for (const i of pageIndexSet) {
-        const pageView = this._pages[i];
-        if (!pageView) {
-          continue;
-        }
+      for (const pageView of this.#getSpreadPages(pageNumber)) {
         spread.append(pageView.div);
         state.pages.push(pageView);
       }
@@ -20580,6 +20565,14 @@ class PDFViewer {
     this.l10n.resume();
     state.scrollDown = pageNumber >= state.previousPageNumber;
     state.previousPageNumber = pageNumber;
+  }
+  #getSpreadPages(pageNumber) {
+    const parity = this._spreadMode - 1;
+    if (parity === -1 || (pageNumber <= 2 && this.#mangaCoverKeepsPairs)) {
+      return this._pages.slice(pageNumber - 1, pageNumber);
+    }
+    const firstIndex = pageNumber % 2 === parity ? pageNumber - 2 : pageNumber - 1;
+    return this._pages.slice(Math.max(0, firstIndex), firstIndex + 2);
   }
   _scrollUpdate() {
     if (this.pagesCount === 0) {
@@ -20604,6 +20597,9 @@ class PDFViewer {
     }
     if (this._scrollMode === ScrollMode.PAGE) {
       this.#ensurePageViewVisible();
+      if (!pageSpot && this._currentScaleValue === "page-fit" && this.#usesMangaPageFit) {
+        this.#setScale("page-fit", { noScroll: true });
+      }
       this.update();
     }
     if (!pageSpot && !this.isInPresentationMode) {
@@ -20615,7 +20611,7 @@ class PDFViewer {
       } = this.container;
       if (this._scrollMode === ScrollMode.HORIZONTAL || left < scrollLeft || right > scrollLeft + clientWidth) {
         pageSpot = {
-          left: 0,
+          left: this._scrollMode === ScrollMode.HORIZONTAL && this._isContainerRtl ? div.clientWidth - clientWidth : 0,
           top: 0
         };
       }
@@ -20729,7 +20725,25 @@ class PDFViewer {
     }
   }
   get #pageWidthScaleFactor() {
+    if (this._spreadMode !== SpreadMode.NONE && this._currentPageNumber === 1 &&
+        document.documentElement.classList.contains("mangaSingleCover")) {
+      return 1;
+    }
     return this._spreadMode !== SpreadMode.NONE && this._scrollMode !== ScrollMode.HORIZONTAL ? 2 : 1;
+  }
+  get #usesMangaPageFit() {
+    return !this.isInPresentationMode && document.documentElement.classList.contains("mangaReadingMode");
+  }
+  #getMangaFitScale(availableWidth, availableHeight) {
+    const pages = this._scrollMode === ScrollMode.PAGE ? this.#getSpreadPages(this._currentPageNumber) : this._pages;
+    const hasWideCover = document.documentElement.classList.contains("mangaSingleCover");
+    let width = 0, height = 0;
+    for (const page of pages) {
+      const fullRow = this._spreadMode === SpreadMode.NONE || (hasWideCover && page.id === 1);
+      width = Math.max(width, page.width * (fullRow ? 1 : 2) / page.scale);
+      height = Math.max(height, page.height / page.scale);
+    }
+    return Math.min(availableWidth / width, availableHeight / height);
   }
   #setScale(value, options) {
     let scale = parseFloat(value);
@@ -20766,7 +20780,9 @@ class PDFViewer {
           scale = pageHeightScale;
           break;
         case "page-fit":
-          scale = Math.min(pageWidthScale, pageHeightScale);
+          scale = this.#usesMangaPageFit
+            ? this.#getMangaFitScale(this.container.clientWidth - hPadding, this.container.clientHeight - vPadding)
+            : Math.min(pageWidthScale, pageHeightScale);
           break;
         case "auto":
           const horizontalScale = isPortraitOrientation(currentPage) ? pageWidthScale : Math.min(pageHeightScale, pageWidthScale);
@@ -21064,7 +21080,7 @@ class PDFViewer {
       case ScrollMode.PAGE:
         return this.#scrollModePageState.scrollDown;
       case ScrollMode.HORIZONTAL:
-        return this.scroll.right;
+        return this.scroll.right !== this._isContainerRtl;
     }
     return this.scroll.down;
   }
@@ -21192,6 +21208,10 @@ class PDFViewer {
   get spreadMode() {
     return this._spreadMode;
   }
+  get #mangaCoverKeepsPairs() {
+    return this._spreadMode === SpreadMode.ODD &&
+      document.documentElement.classList.contains("mangaCoverKeepsPairs");
+  }
   set spreadMode(mode) {
     if (this._spreadMode === mode) {
       return;
@@ -21230,7 +21250,7 @@ class PDFViewer {
             spread = document.createElement("div");
             spread.className = "spread";
             viewer.append(spread);
-          } else if (i % 2 === parity) {
+          } else if (i % 2 === parity || (i === 1 && this.#mangaCoverKeepsPairs)) {
             spread = spread.cloneNode(false);
             viewer.append(spread);
           }
@@ -21317,7 +21337,7 @@ class PDFViewer {
       case ScrollMode.PAGE:
       case ScrollMode.VERTICAL:
         {
-          if (this._spreadMode === SpreadMode.NONE) {
+          if (this._spreadMode === SpreadMode.NONE || (currentPageNumber <= 2 && this.#mangaCoverKeepsPairs)) {
             break;
           }
           const parity = this._spreadMode - 1;

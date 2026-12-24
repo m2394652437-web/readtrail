@@ -1,16 +1,23 @@
-import { addGroup, folderPile, groupPath, insideGroup, moveBooks, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
+import { addGroup, folderPile, groupPath, insideGroup, moveGroup, orderTiles, removeGroup, renameGroup, shelfDrop, type ShelfBook, type ShelfGroup } from './shelf.js'
 import { renderPdfCover } from './pdf.js'
 import { readEpub, type Epub } from './epub.js'
+import { epubCoverKey } from './epub-cover.js'
 import type { Block } from './document.js'
-import type { Book, BookInfo } from './sync.js'
+import type { Book, BookInfo, Record } from './sync.js'
+import { emptyShelfLayout, mergeShelfLayout, normalizeShelfLayout, projectShelfGroups, shelfLayoutTime, type ShelfLayout } from './shelf-sync.js'
 
 export function bookFileName(name: string) {
   return name.slice(name.lastIndexOf('/') + 1) || name
 }
 
 export function bookDisplayName(name: string) {
-  return name.trimEnd().replace(/\.(?:txt|md|markdown|epub|pdf)$/i, '') || name
+  return name.trimEnd()
+    .replace(/\.(?:txt|md|markdown|epub|pdf)$/i, '')
+    .replace(/\s+\(z-library\.sk,\s*1lib\.sk,\s*z-lib\.sk\)(?:\s+\([0-9]+\))?$/i, '')
+    .trimEnd() || name
 }
+
+type ShelfDisplayOrder = (keys: string[], groupId?: string) => string[]
 
 type BookshelfServices = {
   readLocal: <T>(key: string, fallback: T) => T
@@ -25,7 +32,8 @@ type BookshelfServices = {
   storeBook: (book: Book) => Promise<void>
   savePdfCover: (id: string, image: Blob) => Promise<void>
   processDocument: <T>(request: object) => Promise<T>
-  queueUpload: (book: Book) => void
+  queueUpload: (book: Book) => Promise<void>
+  onShelfLayoutChange: () => void
   syncBeforeShelfDelete: (info: BookInfo) => Promise<void>
   prepareStoredBookDeletion: (id: string) => Promise<() => Promise<void>>
   closeDeletedBook: (info: BookInfo) => void
@@ -34,12 +42,13 @@ type BookshelfServices = {
 
 export function createBookshelf({
   readLocal, saveLocal, onComputer, currentBookId, openBook, setBookshelf, showError,
-  loadBook, loadStoredBook, storeBook, savePdfCover, processDocument, queueUpload,
+  loadBook, loadStoredBook, storeBook, savePdfCover, processDocument, queueUpload, onShelfLayoutChange,
   syncBeforeShelfDelete, prepareStoredBookDeletion, closeDeletedBook, removeRemoteCopy,
 }: BookshelfServices) {
   const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
   const status = element('status')
   const bookActions = element('book-actions')
+  const openShelfLocation = element<HTMLButtonElement>('open-shelf-location')
   const removeShelfFolder = element<HTMLButtonElement>('remove-shelf-folder')
   const removeBookButton = element<HTMLButtonElement>('remove-book')
   const bookGroupSelect = element<HTMLSelectElement>('book-group')
@@ -53,6 +62,28 @@ export function createBookshelf({
   const shelfTree = element('shelf-tree')
   const shelfTreeToggle = element<HTMLButtonElement>('shelf-tree-toggle')
   const shelfMoreMenu = element('shelf-more-menu')
+  const shelfSort = element<HTMLSelectElement>('shelf-sort')
+  let sortMode: 'manual' | 'name' | 'recent' = 'manual'
+  const compareNames = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' }).compare
+  function shelfSortKey(groupId?: string) {
+    return groupId === undefined ? 'shelfSort' : 'shelfSort.' + groupId
+  }
+
+  function readShelfSort(groupId?: string) {
+    const mode = readLocal(shelfSortKey(groupId), '')
+    if (mode === 'manual' || mode === 'name' || mode === 'recent') return mode
+    return groupId === undefined ? 'manual' : 'name'
+  }
+
+  shelfSort.onchange = () => {
+    const mode = shelfSort.value
+    if ((mode === 'manual' || mode === 'name' || mode === 'recent') && saveLocal(shelfSortKey(currentShelfGroup()?.id), mode)) {
+      paintLibrary()
+    } else {
+      shelfSort.value = sortMode
+      showShelfGroupStatus(status.textContent ?? '')
+    }
+  }
   const moveShelfFolder = element<HTMLButtonElement>('move-shelf-folder')
   const renameShelfFolder = element<HTMLButtonElement>('rename-shelf-folder')
   const folderMoveDialog = element<HTMLDialogElement>('folder-move-dialog')
@@ -80,75 +111,191 @@ export function createBookshelf({
   const folderStatus = element('folder-status')
 
   let library = readLocal<ShelfBook[]>('library', []).map(info => ({ ...info, name: bookFileName(info.name) }))
-  let shelfGroups = readLocal<ShelfGroup[]>('shelfGroups', [])
-  let shelfRootOrder = readLocal<string[]>('shelfRootOrder', [])
-  let shelfFolderOrders = readLocal<Record<string, string[]>>('shelfFolderOrders', {})
+  function legacyShelfLayout(): ShelfLayout {
+    const layout = emptyShelfLayout()
+    const groups = readLocal<ShelfGroup[]>('shelfGroups', [])
+    for (const { id, name, parentId } of groups) {
+      layout.groups[id] = { at: 0, value: { name, parentId: parentId ?? null } }
+    }
+    for (const { id, groupId } of library) {
+      if (groupId) layout.placements[id] = { at: 0, value: groupId }
+    }
+    const root = readLocal<string[]>('shelfRootOrder', [])
+    const orders = readLocal<Record<string, string[]>>('shelfFolderOrders', {})
+    const known = new Set(groups.map(group => group.id))
+    for (const parentId of [undefined, ...known]) {
+      const tiles = [
+        ...groups.filter(group => group.parentId === parentId).map(group => 'group:' + group.id),
+        ...library.filter(book => (book.groupId && known.has(book.groupId) ? book.groupId : undefined) === parentId)
+          .map(book => 'book:' + book.id),
+      ]
+      const saved = parentId ? orders[parentId] ?? [] : root
+      const order = orderTiles(tiles, saved)
+      if (order.length) layout.orders[parentId ?? ''] = { at: saved.length ? 1 : 0, value: order }
+    }
+    return normalizeShelfLayout(layout)
+  }
+
+  const cachedShelfLayout = readLocal<unknown>('shelfLayout', null)
+  let shelfLayout = cachedShelfLayout ? normalizeShelfLayout(cachedShelfLayout) : legacyShelfLayout()
+  let shelfGroups = projectShelfGroups(shelfLayout)
+  let shelfRootOrder: string[] = []
+  let shelfFolderOrders: Record<string, string[]> = {}
+
+  function bookPlacement(info: ShelfBook): ShelfBook {
+    const placement = shelfLayout.placements[info.id]?.value
+    const groupId = placement && shelfLayout.groups[placement]?.value ? placement : undefined
+    return info.groupId === groupId ? info : { ...info, groupId }
+  }
+
+  function updateShelfOrders() {
+    shelfFolderOrders = {}
+    shelfRootOrder = []
+    for (const [id, order] of Object.entries(shelfLayout.orders)) {
+      const keys = order.value.filter(key => !key.startsWith('book:') ||
+        (shelfLayout.placements[key.slice(5)]?.at ?? 0) <= order.at)
+      if (id) shelfFolderOrders[id] = keys
+      else shelfRootOrder = keys
+    }
+  }
+
+  function installShelfLayout(next: ShelfLayout) {
+    shelfLayout = next
+    shelfGroups = projectShelfGroups(next)
+    library = library.map(bookPlacement)
+    updateShelfOrders()
+  }
+  installShelfLayout(shelfLayout)
+
+  function commitShelfLayout(change: (next: ShelfLayout, at: number) => void) {
+    const next = {
+      groups: { ...shelfLayout.groups },
+      placements: { ...shelfLayout.placements },
+      orders: { ...shelfLayout.orders },
+    }
+    change(next, Math.max(Date.now(), shelfLayoutTime(shelfLayout) + 1))
+    if (!saveLocal('shelfLayout', next)) return false
+    installShelfLayout(next)
+    onShelfLayoutChange()
+    return true
+  }
+
+  function receiveShelfLayout(remote: ShelfLayout) {
+    const next = mergeShelfLayout(shelfLayout, remote)
+    if (JSON.stringify(shelfLayout) === JSON.stringify(next)) return
+    if (!saveLocal('shelfLayout', next)) throw new Error('无法保存书架布局。')
+    installShelfLayout(next)
+    if (shelfFilter !== allShelfGroups && !currentShelfGroup()) shelfFilter = allShelfGroups
+    clearShelfPile?.()
+    paintLibrary()
+  }
   let shelfFilter = allShelfGroups
   let selectedShelfBooks: Set<string> | undefined
   let shelfMoveSelection: ReadonlySet<string> | undefined
-  const pendingPdfCovers = new Map<string, Promise<Blob | null>>()
   let pdfCoverQueue: Promise<unknown> = Promise.resolve()
-  const pdfCoverObserver = new IntersectionObserver(entries => {
+  const loadingShelfCovers = new WeakSet<HTMLElement>()
+  const shelfCoverObserver = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const cover = entry.target as HTMLElement
       if (!entry.isIntersecting || !cover.isConnected) continue
-      pdfCoverObserver.unobserve(cover)
-      void loadShelfCover(cover.dataset.pdfId!, cover).catch(() => {})
+      startShelfCover(cover)
     }
   })
 
-  async function loadPdfCover(id: string): Promise<Blob | null> {
-    const pending = pendingPdfCovers.get(id)
-    if (pending) return pending
+  function startShelfCover(cover: HTMLElement) {
+    const id = cover.dataset.coverId
+    if (!id || !id.startsWith('pdf-') && !id.startsWith('epub-') ||
+      loadingShelfCovers.has(cover) || cover.querySelector('img')) return
+    shelfCoverObserver.unobserve(cover)
+    loadingShelfCovers.add(cover)
+    void loadShelfCover(id, cover).catch(() => {}).finally(() => loadingShelfCovers.delete(cover))
+  }
+
+  function loadPdfCover(id: string, pdf: Blob): Promise<Blob | null> {
     const task = pdfCoverQueue.then(async () => {
-      const stored = await loadStoredBook(id)
-      if (!stored?.pdf) return null
-      if (stored.pdfCover) return stored.pdfCover
-      const image = await renderPdfCover(stored.pdf)
+      const image = await renderPdfCover(pdf)
       if (image) await savePdfCover(id, image).catch(() => {})
       return image
-    }).catch(() => null).finally(() => pendingPdfCovers.delete(id))
-    pendingPdfCovers.set(id, task)
+    }).catch(() => null)
     pdfCoverQueue = task
     return task
   }
 
-  // Folder piles repaint the same covers often, and an EPUB cover costs a whole-book read.
-  // shortcut: covers stay in memory until reload, add eviction if large libraries run short of memory.
-  const shelfCovers = new Map<string, Promise<Blob | null | undefined>>()
-
-  async function loadShelfCover(id: string, cover: HTMLElement) {
-    let pending = shelfCovers.get(id)
-    if (!pending) {
-      pending = id.startsWith('pdf-') ? loadPdfCover(id) : loadBook(id).then(book => epubCover(book?.epub))
-      shelfCovers.set(id, pending)
-      pending.catch(() => shelfCovers.delete(id))
+  async function readShelfCover(id: string) {
+    const isPdf = id.startsWith('pdf-')
+    if (onComputer || isPdf) {
+      const stored = await loadStoredBook(id)
+      if (stored?.pdfCover && isPdf) return stored.pdfCover
+      if (stored?.pdf && isPdf) return loadPdfCover(id, stored.pdf)
+      if (stored?.epub && !isPdf) return epubCover(stored.epub)
     }
-    const asset = await pending
-    if (!asset || !cover.isConnected) return
+    if (onComputer) {
+      try {
+        const response = await fetch('/api/covers/' + encodeURIComponent(id))
+        if (response.ok && response.headers.get('Content-Type')?.startsWith('image/')) {
+          return await response.blob()
+        }
+      } catch {}
+    }
+    return isPdf ? null : epubCover((await loadBook(id))?.epub)
+  }
+
+  // Keep one image URL per book for the page so repeated visits can reuse its decoded cover.
+  const shelfCovers = new Map<string, HTMLImageElement | Promise<HTMLImageElement | undefined>>()
+
+  async function decodeShelfCover(id: string) {
+    const asset = await readShelfCover(id)
+    if (!asset) return
     const image = document.createElement('img')
     image.alt = ''
     const url = URL.createObjectURL(asset)
     image.src = url
     try {
       await image.decode()
-      if (cover.isConnected) cover.append(image)
-    } finally {
+      return image
+    } catch (error) {
       URL.revokeObjectURL(url)
+      throw error
     }
+  }
+
+  async function loadShelfCover(id: string, cover: HTMLElement) {
+    if (cover.querySelector('img')) return
+    let pending = shelfCovers.get(id)
+    if (!pending) {
+      pending = decodeShelfCover(id)
+      shelfCovers.set(id, pending)
+      // The book data may arrive after its shelf entry, so a miss must allow a later read.
+      void pending.then(asset => {
+        if (asset) shelfCovers.set(id, asset)
+        else shelfCovers.delete(id)
+      }, () => shelfCovers.delete(id))
+    }
+    const image = await pending
+    if (image && cover.isConnected && !cover.querySelector('img')) cover.append(image.cloneNode())
   }
 
   function epubCover(epub?: Epub) {
     if (!epub) return
-    // Older imports already stored cover images alongside the other EPUB assets.
-    const coverChapter = epub.landmarks?.find(entry => /^(封面|cover)$/i.test(entry.title.trim()))?.target.chapter ??
-      epub.chapters.findIndex(chapter => /^(封面|cover)$/i.test(chapter.title.trim()))
-    const key = epub.coverKey ?? (epub.images.find(image => image.chapter === coverChapter || /(?:^| · )封面$|^cover$/i.test(image.alt.trim())) ??
-      epub.images.find(image => /(?:^|\/)cover\.[^/]+$/i.test(image.key)))?.key
+    const key = epubCoverKey(epub)
     return epub.assets.find(([assetKey]) => assetKey === key)?.[1]
   }
 
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+  const folderFlights = new Set<Animation>()
+  reducedMotion.addEventListener('change', finishFolderTransition)
+
+  function finishFolderTransition() {
+    for (const flight of folderFlights) flight.cancel()
+    folderFlights.clear()
+  }
+
+  function trackFolderFlight(flight: Animation) {
+    folderFlights.add(flight)
+    const clear = () => folderFlights.delete(flight)
+    void flight.finished.then(clear, clear)
+    return flight.finished
+  }
 
   // Moves shelf buttons in the DOM, then slides each one from where it was drawn.
   function slideBooks(change: () => void, skip?: Element) {
@@ -158,35 +305,162 @@ export function createBookshelf({
     if (reducedMotion.matches) return
     buttons.forEach((button, index) => {
       if (button === skip) return
-      const after = button.getBoundingClientRect()
-      const dx = before[index].left - after.left
-      const dy = before[index].top - after.top
-      if (dx || dy) button.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], { duration: 220, easing: 'ease-out' })
+      slideShelfTile(button, before[index])
     })
+  }
+
+  function slideShelfTile(button: HTMLElement, before: DOMRect) {
+    const after = button.getBoundingClientRect()
+    const dx = before.left - after.left
+    const dy = before.top - after.top
+    if (dx || dy) button.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], { duration: 220, easing: 'ease-out' })
   }
 
   function shelfTileKey(tile: HTMLElement) {
     return tile.dataset.groupId ? 'group:' + tile.dataset.groupId : 'book:' + tile.dataset.id
   }
 
-  function saveShelfTileOrder() {
+  function visibleShelfOrder() {
+    const tiles = shelfGrid.querySelectorAll<HTMLButtonElement>(':scope > button:not([data-parent-pile])')
+    return Array.from(tiles, shelfTileKey)
+  }
+
+  function saveShelfTileOrder(beforeOrder?: string[]) {
     const group = currentShelfGroup()
-    const tiles = shelfGrid.querySelectorAll<HTMLButtonElement>(':scope > button')
-    const order = Array.from(tiles, shelfTileKey)
+    const visible = visibleShelfOrder()
+    if (beforeOrder && visible.length === beforeOrder.length && visible.every((key, index) => key === beforeOrder[index])) return
+    const visibleKeys = new Set(visible)
+    const localBooks = new Set(library.map(book => 'book:' + book.id))
     const previous = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
-    if (order.length === previous.length && order.every((key, index) => key === previous[index])) return
-    const folderOrders = group && { ...shelfFolderOrders, [group.id]: order }
-    if (folderOrders ? saveLocal('shelfFolderOrders', folderOrders) : saveLocal('shelfRootOrder', order)) {
-      if (folderOrders) shelfFolderOrders = folderOrders
-      else shelfRootOrder = order
+    // Preserve slots for books that are in the layout but have not been downloaded here.
+    const order: string[] = []
+    let index = 0
+    for (const key of previous) {
+      if (visibleKeys.has(key)) order.push(visible[index++])
+      else if (key.startsWith('book:') && !localBooks.has(key)) {
+        const placement = shelfLayout.placements[key.slice(5)]?.value
+        const parentId = placement && shelfLayout.groups[placement]?.value ? placement : undefined
+        if (parentId === group?.id) order.push(key)
+      }
+    }
+    order.push(...visible.slice(index))
+    const previousSort = sortMode
+    const switchedToManual = previousSort !== 'manual'
+    const orderChanged = order.length !== previous.length || order.some((key, index) => key !== previous[index])
+    if (!switchedToManual && !orderChanged) return
+    if (switchedToManual) {
+      if (!saveLocal(shelfSortKey(group?.id), 'manual')) {
+        paintLibrary()
+        showShelfGroupStatus(status.textContent ?? '')
+        return
+      }
+      sortMode = 'manual'
+      shelfSort.value = 'manual'
+    }
+    if (!orderChanged) {
+      paintShelfGroups()
+      return
+    }
+    if (commitShelfLayout((next, at) => { next.orders[group?.id ?? ''] = { at, value: order } })) {
       paintShelfGroups()
     } else {
+      if (switchedToManual) saveLocal(shelfSortKey(group?.id), previousSort)
       paintLibrary()
       showShelfGroupStatus(status.textContent ?? '')
     }
   }
 
-  function enableShelfDrag(button: HTMLButtonElement) {
+  let clearShelfPile: (() => void) | undefined
+
+  function liftShelfPile(button: HTMLButtonElement, chosen: ReadonlySet<string>) {
+    clearShelfPile?.()
+    const layer = document.createElement('div')
+    layer.className = 'shelf-drag-pile'
+    layer.setAttribute('aria-hidden', 'true')
+    const cover = button.querySelector<HTMLElement>(':scope > .shelf-cover')!
+    const origin = cover.getBoundingClientRect()
+    const tiles = Array.from(shelfGrid.querySelectorAll<HTMLButtonElement>(':scope > button[data-id]'))
+      .filter(tile => chosen.has(tile.dataset.id!))
+    // Only the top six layers can be seen. The full selection still moves together.
+    const maxLayers = 6
+    const grabbedIndex = tiles.indexOf(button)
+    const first = Math.max(0, Math.min(grabbedIndex - 2, tiles.length - maxLayers))
+    const nearby = tiles.slice(first, first + maxLayers).filter(tile => tile !== button)
+    const cards = [button, ...nearby].map((tile, index) => {
+      const source = tile.querySelector<HTMLElement>(':scope > .shelf-cover')!
+      const bounds = source.getBoundingClientRect()
+      const copy = source.cloneNode(true) as HTMLElement
+      copy.querySelector('.shelf-selection-mark')?.remove()
+      copy.querySelector('.shelf-drag-handle')?.remove()
+      const image = source.querySelector('img')
+      if (image?.naturalWidth) {
+        // Use the decoded pixels because shelf covers revoke their object URLs.
+        const canvas = document.createElement('canvas')
+        const scale = Math.min(1, 2 * origin.width / image.naturalWidth, 2 * origin.height / image.naturalHeight)
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+        canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height)
+        copy.querySelector('img')?.replaceWith(canvas)
+      }
+      const side = index % 2 ? 1 : -1
+      copy.style.width = origin.width + 'px'
+      copy.style.height = origin.height + 'px'
+      copy.style.zIndex = String(maxLayers - index)
+      copy.style.transform = `translate(${side * index * 4}px, ${-index * 4}px) rotate(${side * index * 2}deg)`
+      layer.append(copy)
+      return { source, bounds, copy }
+    })
+    document.body.append(layer)
+    shelfGrid.classList.add('shelf-pile-dragging')
+    for (const { bounds, copy } of cards) {
+      if (!reducedMotion.matches) {
+        copy.animate([
+          { transform: `translate(${bounds.left - origin.left}px, ${bounds.top - origin.top}px)` },
+          { transform: copy.style.transform },
+        ], { duration: 220, easing: 'cubic-bezier(.2, .8, .2, 1)' })
+      }
+    }
+    let left = origin.left
+    let top = origin.top
+    function move(dx: number, dy: number) {
+      left = origin.left + dx
+      top = origin.top + dy
+      layer.style.translate = `${left}px ${top}px`
+    }
+    const cleanup = () => {
+      if (clearShelfPile !== cleanup) return
+      clearShelfPile = undefined
+      layer.remove()
+      shelfGrid.classList.remove('shelf-pile-dragging')
+    }
+    clearShelfPile = cleanup
+    move(0, 0)
+    return {
+      move,
+      settle(destination?: DOMRect) {
+        if (reducedMotion.matches || !button.isConnected && !destination) {
+          cleanup()
+          return
+        }
+        const endPositions = cards.map(({ source, copy }) => {
+          const bounds = destination ?? source.getBoundingClientRect()
+          const from = getComputedStyle(copy).transform
+          const to = `translate(${bounds.left - left}px, ${bounds.top - top}px) scale(${bounds.width / origin.width}, ${bounds.height / origin.height})`
+          return { copy, from, to }
+        })
+        const flights = endPositions.map(({ copy, from, to }) => {
+          for (const animation of copy.getAnimations()) animation.cancel()
+          return copy.animate([
+            { transform: from, opacity: 1 },
+            { transform: to, opacity: destination ? 0 : 1 },
+          ], { duration: 240, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'forwards' }).finished
+        })
+        void Promise.allSettled(flights).then(cleanup)
+      },
+    }
+  }
+
+  function enableShelfDrag(button: HTMLButtonElement, fromSelection = false) {
     const folderTile = !!button.dataset.groupId
     let moved = false
     const open = button.onclick
@@ -198,15 +472,20 @@ export function createBookshelf({
     button.ondragstart = event => event.preventDefault()
     button.addEventListener('pointerdown', event => {
       if (!event.isPrimary || event.button !== 0 || fileInput.disabled) return
+      const selection = fromSelection && selectedShelfBooks
+      if (fromSelection && (!selection || !selection.has(button.dataset.id!))) return
+      const batch = selection ? new Set(selection) : undefined
       const touchBody = event.pointerType === 'touch' && !(event.target as Element).closest('.shelf-drag-handle')
       if (touchBody && !folderTile) return
       const listeners = new AbortController()
       const options = { signal: listeners.signal }
       const start = button.getBoundingClientRect()
       const grab = { x: event.clientX - start.left, y: event.clientY - start.top }
+      const beforeOrder = visibleShelfOrder()
       moved = false
 
       let highlighted: HTMLButtonElement | undefined
+      let pile: ReturnType<typeof liftShelfPile> | undefined
 
       function highlight(tile?: HTMLButtonElement) {
         if (highlighted === tile) return
@@ -218,12 +497,14 @@ export function createBookshelf({
       function shelfTarget(pointer: { clientX: number; clientY: number }) {
         return document.elementsFromPoint(pointer.clientX, pointer.clientY)
           .map(hit => hit.closest<HTMLButtonElement>('#books > button'))
-          .find(tile => tile && tile !== button) ?? undefined
+          .find(tile => tile && tile !== button && (folderTile || !tile.hasAttribute('data-parent-pile'))) ?? undefined
       }
 
       function dropAt(pointer: { clientX: number; clientY: number }) {
         const target = shelfTarget(pointer)
         if (!target) return {}
+        if (batch) return target.dataset.groupId ? { target, drop: 'into' as const } : {}
+        if (target.hasAttribute('data-parent-pile')) return { target, drop: 'into' as const }
         const tiles = Array.from(shelfGrid.children)
         const { left, width } = target.getBoundingClientRect()
         const drop = shelfDrop(tiles.indexOf(button), { index: tiles.indexOf(target), folder: !!target.dataset.groupId, left, width }, pointer.clientX)
@@ -233,6 +514,10 @@ export function createBookshelf({
       function follow(pointer: { clientX: number; clientY: number }) {
         const { target, drop } = dropAt(pointer)
         highlight(drop === 'into' ? target : undefined)
+        if (pile) {
+          pile.move(pointer.clientX - event.clientX, pointer.clientY - event.clientY)
+          return
+        }
         // A tile still sliding away would bounce straight back under the pointer.
         if (target && (drop === 'before' || drop === 'after') && !target.getAnimations().length) {
           slideBooks(() => drop === 'after' ? target.after(button) : target.before(button), button)
@@ -250,33 +535,51 @@ export function createBookshelf({
         const from = button.style.translate
         button.style.translate = ''
         button.classList.remove('lifted')
-        if (!button.isConnected) return
+        if (!button.isConnected) {
+          pile?.settle()
+          return
+        }
         if (!pointer || fileInput.disabled) {
-          paintLibrary()
+          if (pile) pile.settle()
+          else paintLibrary()
           return
         }
         const groupId = drop === 'into' ? target?.dataset.groupId : undefined
-        if (groupId && folderTile) {
+        const parentPile = drop === 'into' && target?.hasAttribute('data-parent-pile')
+        if (folderTile && (groupId || parentPile)) {
           const group = shelfGroups.find(item => item.id === button.dataset.groupId)
-          if (group) showShelfGroupStatus(moveFolderTo(group, groupId))
+          if (group) showShelfGroupStatus(moveFolderTo(group, parentPile ? currentShelfGroup()?.parentId : groupId))
           return
         }
         if (groupId) {
-          const saved = saveLibrary(moveBooks(library, new Set([button.dataset.id!]), groupId))
-          paintLibrary()
-          showShelfGroupStatus(saved ? '已移动 1 份文档。' : status.textContent ?? '')
+          const chosen = batch ?? new Set([button.dataset.id!])
+          const saved = saveBookPlacement(chosen, groupId)
+          pile?.settle(saved ? target?.querySelector('.shelf-folder')?.getBoundingClientRect() : undefined)
+          if (saved && batch) {
+            for (const id of batch) selectedShelfBooks?.delete(id)
+          }
+          if (saved || !pile) repaintShelfAfterMove(saved ? chosen : undefined)
+          showShelfGroupStatus(saved ? '已移动 ' + chosen.size + ' 份文档。' : status.textContent ?? '')
+          return
+        }
+        if (pile) {
+          pile.settle()
           return
         }
         if (!reducedMotion.matches) {
           button.animate([{ translate: from }, { translate: '0 0' }], { duration: 260, easing: 'cubic-bezier(.2, .8, .2, 1)' })
         }
-        saveShelfTileOrder()
+        if (!batch) saveShelfTileOrder(beforeOrder)
       }
 
       function lift() {
         moved = true
         // A running settle animation would override the translate set below.
         for (const animation of button.getAnimations()) animation.cancel()
+        if (batch && batch.size > 1) {
+          pile = liftShelfPile(button, batch)
+          return
+        }
         button.classList.add('lifted')
       }
 
@@ -339,9 +642,10 @@ export function createBookshelf({
   function moveShelfTile(button: HTMLButtonElement, step: -1 | 1) {
     const sibling = step < 0 ? button.previousElementSibling : button.nextElementSibling
     if (!sibling?.matches('button[data-id], button[data-group-id]') || fileInput.disabled) return
+    const beforeOrder = visibleShelfOrder()
     slideBooks(() => step < 0 ? sibling.before(button) : sibling.after(button))
     button.focus()
-    saveShelfTileOrder()
+    saveShelfTileOrder(beforeOrder)
   }
 
   function moveShelfTileByKey(button: HTMLButtonElement, event: KeyboardEvent) {
@@ -390,6 +694,7 @@ export function createBookshelf({
       const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
       const children = orderTiles(shelfGroups.filter(item => item.parentId === group?.id).map(item => 'group:' + item.id), order)
         .map(key => shelfGroups.find(item => 'group:' + item.id === key)!)
+      if (readShelfSort(group?.id) !== 'manual') children.sort((a, b) => compareNames(a.name, b.name))
       const open = shelfTreeOpen.has(id)
       const item = document.createElement('li')
       item.dataset.treeId = id
@@ -464,21 +769,23 @@ export function createBookshelf({
     deleteSelectedShelfBooks.disabled = fileInput.disabled || !count
   }
 
-  function toggleShelfSelection() {
+  function setShelfSelectionMode(active: boolean) {
     finishShelfSelectionBox()
     shelfMoreMenu.hidePopover()
-    selectedShelfBooks = selectedShelfBooks ? undefined : new Set()
+    if (!active) clearShelfPile?.()
+    selectedShelfBooks = active ? new Set() : undefined
     showShelfGroupStatus('')
     paintLibrary()
   }
   selectShelfBooks.onclick = () => {
-    toggleShelfSelection()
+    setShelfSelectionMode(true)
     finishShelfSelection.focus()
   }
-  finishShelfSelection.onclick = () => {
-    toggleShelfSelection()
+  function exitShelfSelection() {
+    setShelfSelectionMode(false)
     element('shelf-more').focus()
   }
+  finishShelfSelection.onclick = exitShelfSelection
   // Right-align the menu under its button; it has no size yet before it opens.
   shelfMoreMenu.addEventListener('beforetoggle', event => {
     if ((event as ToggleEvent).newState !== 'open') return
@@ -527,7 +834,7 @@ export function createBookshelf({
 
   localShelf.addEventListener('pointerdown', event => {
     if (fileInput.disabled || shelfBoxDrag || event.pointerType !== 'mouse' || event.button !== 0
-      || (event.target !== localShelf && event.target !== shelfGrid) || !shelfGrid.querySelector('button[data-id]')) return
+      || !isShelfBlank(event.target) || (!selectedShelfBooks && !shelfGrid.querySelector('button[data-id]'))) return
     const bounds = localShelf.getBoundingClientRect()
     shelfBoxDrag = {
       pointerId: event.pointerId,
@@ -541,6 +848,11 @@ export function createBookshelf({
     event.preventDefault()
     localShelf.setPointerCapture(event.pointerId)
   })
+
+  function isShelfBlank(target: EventTarget | null) {
+    return target === localShelf || target === shelfGrid || target === shelfGrid.parentElement
+      || target === shelfGrid.parentElement?.parentElement
+  }
 
   function updateShelfSelectionBox() {
     const drag = shelfBoxDrag
@@ -606,16 +918,21 @@ export function createBookshelf({
     shelfBoxDrag.pointerX = event.clientX
     shelfBoxDrag.pointerY = event.clientY
     updateShelfSelectionBox()
+    const clickedBlank = !shelfBoxDrag.active && event.button === 0
+      && isShelfBlank(document.elementFromPoint(event.clientX, event.clientY))
     finishShelfSelectionBox(true)
+    if (clickedBlank && selectedShelfBooks) exitShelfSelection()
   })
   localShelf.addEventListener('lostpointercapture', event => {
     if (shelfBoxDrag?.pointerId === event.pointerId) finishShelfSelectionBox()
   })
   window.addEventListener('blur', () => finishShelfSelectionBox())
   window.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !shelfBoxDrag) return
+    if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || localShelf.hidden || element('local-layout').hidden
+      || document.querySelector(':modal, :popover-open') || (!shelfBoxDrag && !selectedShelfBooks)) return
     event.preventDefault()
-    finishShelfSelectionBox()
+    if (selectedShelfBooks) exitShelfSelection()
+    else finishShelfSelectionBox()
   })
   localShelf.addEventListener('scroll', () => {
     if (shelfBoxDrag?.active) updateShelfSelectionBox()
@@ -626,17 +943,32 @@ export function createBookshelf({
     shelfGroupStatus.hidden = !message
   }
 
-  function updateShelfGroups(groups: ShelfGroup[], filter: string) {
-    if (!saveLocal('shelfGroups', groups)) {
+  function updateShelfGroups(groups: ShelfGroup[], filter: string, moved = false) {
+    const previous = new Map(shelfGroups.map(group => [group.id, group]))
+    if (!commitShelfLayout((next, at) => {
+      for (const { id, name, parentId } of groups) {
+        const old = previous.get(id)
+        if (old?.name !== name || old.parentId !== parentId) {
+          next.groups[id] = { at, value: { name, parentId: parentId ?? null } }
+        }
+        previous.delete(id)
+      }
+      for (const { id, parentId } of previous.values()) {
+        next.groups[id] = { at, value: null }
+        for (const [bookId, placement] of Object.entries(next.placements)) {
+          if (placement.value === id) next.placements[bookId] = { at, value: parentId ?? null }
+        }
+      }
+    })) {
       showShelfGroupStatus(status.textContent ?? '')
       return
     }
     finishShelfSelectionBox()
-    shelfGroups = groups
     if (filter !== shelfFilter) selectedShelfBooks?.clear()
     shelfFilter = filter
     showShelfGroupStatus('')
-    paintLibrary()
+    if (moved) repaintShelfAfterMove()
+    else paintLibrary()
     focusCurrentShelf()
     return true
   }
@@ -652,24 +984,37 @@ export function createBookshelf({
     if (group) for (const item of [undefined, ...groupPath(shelfGroups, group)]) shelfTreeOpen.add(item?.id ?? allShelfGroups)
     finishShelfSelectionBox()
     if (groupId !== shelfFilter) selectedShelfBooks?.clear()
+    finishFolderTransition()
     const left = currentShelfGroup()
-    const leaving = [...shelfGrid.querySelectorAll<HTMLElement>(':scope > button > .shelf-cover, :scope > button > .shelf-folder')]
-      .map(cover => ({ cover, rect: cover.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.bottom > 0 && rect.top < innerHeight)
+    const returningToParent = left && groupId === (left.parentId ?? allShelfGroups) && groupId !== shelfFilter
+    const parentPile = returningToParent
+      ? shelfGrid.querySelector<HTMLElement>(':scope > [data-parent-pile] > .shelf-folder')
+      : null
+    const parentOrigin = parentPile ? capturePileOrigin(parentPile) : undefined
+    const enteringChild = group && (group.parentId ?? allShelfGroups) === shelfFilter
+    const leaving = !reducedMotion.matches && (enteringChild || left)
+      ? visiblePileCovers(enteringChild ? groupId : undefined)
+      : []
     shelfFilter = groupId
     showShelfGroupStatus('')
     paintLibrary()
-    if (left) closeFolderPile(left, leaving)
+    if (enteringChild) {
+      gatherIntoPile(shelfGrid.querySelector(':scope > [data-parent-pile] > .shelf-folder'), leaving)
+    } else if (left) closeFolderPile(left, leaving)
+    if (parentOrigin) spreadFolderPile(parentOrigin)
   }
 
   // Leaving a folder for one of its ancestors gathers its visible tiles back into its pile.
   function closeFolderPile(left: ShelfGroup, leaving: { cover: HTMLElement; rect: DOMRect }[]) {
-    if (!leaving.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return
     const path = groupPath(shelfGroups, left)
     const at = path.findIndex(item => item.id === shelfFilter)
     const shown = at < 0 ? shelfFilter === allShelfGroups ? path[0] : undefined : path[at + 1]
-    const pile = shown && shelfGrid.querySelector<HTMLElement>(`:scope > button[data-group-id="${CSS.escape(shown.id)}"] > .shelf-folder`)
-    if (!pile) return
+    const pile = shown ? shelfGrid.querySelector<HTMLElement>(`:scope > button[data-group-id="${CSS.escape(shown.id)}"] > .shelf-folder`) : null
+    gatherIntoPile(pile, leaving)
+  }
+
+  function gatherIntoPile(pile: HTMLElement | null, leaving: { cover: HTMLElement; rect: DOMRect }[]) {
+    if (!pile || !leaving.length) return
     const to = pile.getBoundingClientRect()
     const tilts = [...pile.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
     // The old covers are already out of the grid; they fly in a fixed layer above it.
@@ -682,10 +1027,10 @@ export function createBookshelf({
       layer.append(cover)
       const x = to.x + to.width / 2 - rect.x - rect.width / 2
       const y = to.y + to.height / 2 - rect.y - rect.height / 2
-      const end = `translate(${x}px, ${y}px) scale(${to.width / rect.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
-      const delay = Math.min(leaving.length - 1 - index, 12) * 30
-      return cover.animate([{ transform: 'none' }, { transform: end, opacity: 1, offset: .85 }, { transform: end, opacity: 0 }],
-        { duration: 400, delay, easing: 'cubic-bezier(.4, 0, .6, 1)', fill: 'both' }).finished
+      const end = `translate(${x}px, ${y}px) scale(${to.width / rect.width}) rotate(${tilts[index] ?? '0deg'})`
+      const delay = Math.min(leaving.length - 1 - index, 12) * 24
+      return trackFolderFlight(cover.animate([{ transform: 'none' }, { transform: end, opacity: 1, offset: .85 }, { transform: end, opacity: 0 }],
+        { duration: 300, delay, easing: 'cubic-bezier(.4, 0, .6, 1)', fill: 'both' }))
     })
     void Promise.allSettled(flights).then(() => layer.remove())
   }
@@ -715,23 +1060,15 @@ export function createBookshelf({
   }
   function removeShelfGroup(group: ShelfGroup) {
     if (fileInput.disabled || !window.confirm('删除文件夹「' + group.name + '」？其中的文档和子文件夹将移到上一级。')) return
-    const previous = library
-    const { groups, books } = removeGroup(shelfGroups, library, group)
-    if (books !== library && !saveLibrary(books)) {
-      showShelfGroupStatus(status.textContent ?? '')
-      return
-    }
-    if (!updateShelfGroups(groups, group.parentId ?? allShelfGroups) && library !== previous) {
-      if (saveLocal('library', previous)) library = previous
-      else paintLibrary()
-    }
+    const { groups } = removeGroup(shelfGroups, [], group)
+    updateShelfGroups(groups, group.parentId ?? allShelfGroups)
   }
 
   function moveFolderTo(group: ShelfGroup, parentId?: string) {
     const groups = moveGroup(shelfGroups, group, parentId)
     if (typeof groups === 'string') return groups
     if (groups === shelfGroups) return ''
-    return updateShelfGroups(groups, shelfFilter) ? '' : status.textContent ?? ''
+    return updateShelfGroups(groups, shelfFilter, true) ? '' : status.textContent ?? ''
   }
 
   function openFolderMove(group: ShelfGroup) {
@@ -785,8 +1122,16 @@ export function createBookshelf({
   element('cancel-shelf-move').onclick = () => moveShelfDialog.close()
   function saveLibrary(updated: ShelfBook[]) {
     if (!saveLocal('library', updated)) return false
-    library = updated
+    library = updated.map(bookPlacement)
     return true
+  }
+
+  function saveBookPlacement(ids: ReadonlySet<string>, groupId?: string) {
+    const changed = library.filter(info => ids.has(info.id) && info.groupId !== groupId)
+    if (!changed.length) return true
+    return commitShelfLayout((next, at) => {
+      for (const { id } of changed) next.placements[id] = { at, value: groupId ?? null }
+    })
   }
 
   moveShelfForm.onsubmit = event => {
@@ -794,7 +1139,7 @@ export function createBookshelf({
     const selected = shelfMoveSelection ?? new Set(Array.from(moveShelfList.querySelectorAll<HTMLInputElement>('input:checked'), box => box.value))
     const groupId = bookGroupSelect.value || undefined
     if (fileInput.disabled || !selected.size || (groupId && !shelfGroups.some(group => group.id === groupId))) return
-    if (!saveLibrary(moveBooks(library, selected, groupId))) {
+    if (!saveBookPlacement(selected, groupId)) {
       moveShelfStatus.textContent = status.textContent
       moveShelfStatus.hidden = false
       return
@@ -822,7 +1167,7 @@ export function createBookshelf({
     event.preventDefault()
     if (fileInput.disabled) return
     finishShelfSelectionBox()
-    moveShelfBook.hidden = ungroupShelfBook.hidden = removeBookButton.hidden = true
+    openShelfLocation.hidden = moveShelfBook.hidden = ungroupShelfBook.hidden = removeBookButton.hidden = true
     renameShelfFolder.hidden = moveShelfFolder.hidden = removeShelfFolder.hidden = false
     const act = (action: (group: ShelfGroup) => void) => () => {
       bookActions.hidePopover()
@@ -839,55 +1184,108 @@ export function createBookshelf({
     const cover = document.createElement('span')
     cover.className = 'shelf-cover'
     cover.setAttribute('aria-hidden', 'true')
-    if (id?.startsWith('pdf-')) {
-      cover.dataset.pdfId = id
-      pdfCoverObserver.observe(cover)
-    } else if (id?.startsWith('epub-')) {
-      void loadShelfCover(id, cover).catch(() => {})
+    if (id) cover.dataset.coverId = id
+    if (id?.startsWith('pdf-') || id?.startsWith('epub-')) {
+      const cached = shelfCovers.get(id)
+      if (cached instanceof HTMLImageElement) cover.append(cached.cloneNode())
+      else shelfCoverObserver.observe(cover)
     }
     return cover
   }
 
-  // Opening a folder spreads its pile: every tile flies out from where the pile stood.
-  function openFolderPile(icon: HTMLElement, group: ShelfGroup) {
+  async function openReadableBookLocation(info: ShelfBook) {
+    const book = await loadBook(info.id)
+    if (!book) throw new Error('电脑上没有这份文档。')
+    let name = bookFileName(info.name)
+    let data = book.pdf ?? book.source
+    if (!data) {
+      let end = 0
+      const text = book.blocks.map(block => {
+        const separator = block.offset > end ? '\n' : ''
+        end = block.offset + block.text.length
+        return separator + block.text
+      }).join('')
+      if (!text.trim()) throw new Error('请重新导入原文件，再打开文件所在位置。')
+      if (book.epub || !/\.(txt|md|markdown)$/i.test(name)) name = bookDisplayName(name) + '.txt'
+      data = new Blob([text], { type: 'text/plain;charset=utf-8' })
+    }
+    const result = await fetch('/api/open-book-location/' + encodeURIComponent(info.id), {
+      method: 'POST', headers: { 'X-Reader-Filename': encodeURIComponent(name) }, body: data,
+    })
+    if (!result.ok) throw new Error('无法生成或打开可读副本。')
+    return name
+  }
+
+  function capturePileOrigin(icon: HTMLElement) {
+    if (reducedMotion.matches) return
     const from = icon.getBoundingClientRect()
     const tilts = [...icon.querySelectorAll<HTMLElement>(':scope > .shelf-cover')].reverse().map(cover => cover.style.getPropertyValue('--tilt'))
+    return { from, tilts }
+  }
+
+  function openFolderPile(icon: HTMLElement, group: ShelfGroup) {
+    const origin = capturePileOrigin(icon)
     openShelfGroup(group.id)
     focusCurrentShelf()
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
-    const tiles = [...document.querySelectorAll<HTMLElement>('#books > button')]
-    tiles.forEach((tile, index) => {
-      const cover = tile.querySelector<HTMLElement>(':scope > .shelf-cover, :scope > .shelf-folder')
-      if (!cover) return
-      const to = cover.getBoundingClientRect()
+    if (origin) spreadFolderPile(origin)
+  }
+
+  function visiblePileCovers(excludedGroupId?: string) {
+    const viewport = localShelf.getBoundingClientRect()
+    const covers = shelfGrid.querySelectorAll<HTMLElement>(
+      ':scope > button:not([data-parent-pile]) > :is(.shelf-cover, .shelf-folder)',
+    )
+    return Array.from(covers, cover => ({ cover, rect: cover.getBoundingClientRect() }))
+      .filter(({ cover, rect }) => (!excludedGroupId || cover.parentElement?.dataset.groupId !== excludedGroupId) &&
+        rect.width > 0 && rect.height > 0 && rect.bottom > Math.max(0, viewport.top) &&
+        rect.top < Math.min(innerHeight, viewport.bottom))
+  }
+
+  function spreadFolderPile({ from, tilts }: { from: DOMRect; tilts: string[] }) {
+    // Measure the entire visible set before starting animations that invalidate styles.
+    const tiles = visiblePileCovers()
+    for (const { cover } of tiles) {
+      startShelfCover(cover)
+      for (const layer of cover.querySelectorAll<HTMLElement>('[data-cover-id]')) startShelfCover(layer)
+    }
+    tiles.forEach(({ cover, rect: to }, index) => {
       const x = from.x + from.width / 2 - to.x - to.width / 2
       const y = from.y + from.height / 2 - to.y - to.height / 2
-      const start = `translate(${x}px, ${y}px) scale(${from.width / to.width}) rotate(${tilts[index % tilts.length] ?? '0deg'})`
+      const start = `translate(${x}px, ${y}px) scale(${from.width / to.width}) rotate(${tilts[index] ?? '0deg'})`
       const timing: KeyframeAnimationOptions = { duration: 450, delay: Math.min(index, 12) * 30, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' }
       // The first tile starts on top, as it lay in the pile.
-      const zIndex = String(tiles.length - index)
-      cover.animate([{ transform: start, zIndex }, { transform: 'none', zIndex }], timing)
-      tile.querySelector(':scope > .shelf-title')?.animate([{ opacity: 0 }, { opacity: 1 }], timing)
+      const tile = cover.parentElement
+      cover.style.zIndex = String(tiles.length - index)
+      const flight = cover.animate([{ transform: start }, { transform: 'none' }], timing)
+      const clearStacking = () => {
+        if (cover.parentElement === tile) cover.style.zIndex = ''
+      }
+      void trackFolderFlight(flight).then(clearStacking, clearStacking)
+      const title = tile?.querySelector(':scope > .shelf-title')
+      if (title) trackFolderFlight(title.animate([{ opacity: 0 }, { opacity: 1 }], timing))
     })
   }
 
-  function shelfFolderButton(group: ShelfGroup, sortable: boolean) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.dataset.groupId = group.id
+  function shelfFolderIcon(displayOrder: ShelfDisplayOrder, group?: ShelfGroup) {
     const icon = document.createElement('span')
     icon.className = 'shelf-folder'
     icon.setAttribute('aria-hidden', 'true')
-    const pile = folderPile(shelfGroups, library, shelfFolderOrders, group)
+    const pile = folderPile(shelfGroups, library, shelfFolderOrders, group, shelfRootOrder, displayOrder)
     if (!pile.length) icon.classList.add('shelf-empty')
     // The first child is the bottom layer, so later layers paint on top.
     // Each folder leans its own way, the same on every repaint.
     let seed = 2166136261
-    for (const char of group.id) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619)
-    const tilts = [-4 - (seed >>> 8) % 6, 3 + (seed >>> 16) % 6, (seed >>> 24) % 5 - 2]
+    for (const char of group?.id ?? allShelfGroups) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619)
+    const lean = (seed >>> 24) % 5 - 2
     for (const [index, layer] of pile.reverse().entries()) {
       const cover = shelfCover(layer.bookId)
-      cover.style.setProperty('--tilt', tilts[index] + 'deg')
+      const spread = pile.length === 1 ? 0 : 2 * index / (pile.length - 1) - 1
+      cover.style.setProperty('--tilt', `${lean + spread * 8}deg`)
+      cover.style.setProperty('--fan-x', `${spread * 18}%`)
+      cover.style.setProperty('--fan-tilt', `${lean + spread * 13}deg`)
+      cover.style.setProperty('--drop-x', `${spread * 30}%`)
+      cover.style.setProperty('--drop-tilt', `${lean + spread * 19}deg`)
+      cover.style.transitionDelay = `${Math.min(index, 4) * 20}ms`
       if (layer.bundle) {
         const tape = document.createElement('span')
         tape.className = 'shelf-tape'
@@ -896,6 +1294,14 @@ export function createBookshelf({
       }
       icon.append(cover)
     }
+    return icon
+  }
+
+  function shelfFolderButton(group: ShelfGroup, sortable: boolean, draggable: boolean, displayOrder: ShelfDisplayOrder) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.groupId = group.id
+    const icon = shelfFolderIcon(displayOrder, group)
     const title = document.createElement('span')
     title.className = 'shelf-title'
     title.textContent = group.name
@@ -909,15 +1315,36 @@ export function createBookshelf({
     }
     button.setAttribute('aria-keyshortcuts', sortable ? 'Alt+ArrowLeft Alt+ArrowRight Shift+F10' : 'Shift+F10')
     button.onkeydown = event => moveShelfTileByKey(button, event)
-    if (sortable) {
+    if (draggable) {
       addShelfDragHandle(icon)
       enableShelfDrag(button)
     }
     return button
   }
 
+  function repaintShelfAfterMove(leaving?: ReadonlySet<string>) {
+    const positions = new Map<string, DOMRect>()
+    const selector = ':scope > :is(button[data-id], button[data-group-id])'
+    if (!reducedMotion.matches) {
+      for (const tile of shelfGrid.querySelectorAll<HTMLElement>(selector)) {
+        if (tile.dataset.id && leaving?.has(tile.dataset.id)) continue
+        positions.set(shelfTileKey(tile), tile.getBoundingClientRect())
+      }
+    }
+    paintLibrary()
+    if (!positions.size) return
+    for (const tile of shelfGrid.querySelectorAll<HTMLElement>(selector)) {
+      const before = positions.get(shelfTileKey(tile))
+      if (before) slideShelfTile(tile, before)
+    }
+  }
+
   function paintLibrary() {
-    pdfCoverObserver.disconnect()
+    finishFolderTransition()
+    const group = currentShelfGroup()
+    sortMode = readShelfSort(group?.id)
+    shelfSort.value = sortMode
+    shelfCoverObserver.disconnect()
     finishShelfSelectionBox()
     bookActions.hidePopover()
     paintShelfGroups()
@@ -929,19 +1356,33 @@ export function createBookshelf({
       }
     }
     paintShelfSelection()
-    const group = currentShelfGroup()
     const childGroups = shelfGroups.filter(item => item.parentId === group?.id)
     element('shelf-group-empty').hidden = visible.length + childGroups.length > 0 || shelfFilter === allShelfGroups
     const sortable = childGroups.length + visible.length > 1
-    const folders = childGroups.map(item => shelfFolderButton(item, sortable))
+    const groupNames = new Map(shelfGroups.map(item => [item.id, item.name]))
+    const bookNames = new Map(library.map(info => [info.id, bookDisplayName(info.name)]))
+    const displayOrder: ShelfDisplayOrder = (keys, groupId) => {
+      const mode = readShelfSort(groupId)
+      if (mode === 'manual') return keys
+      return keys.map(key => {
+        const folder = key.startsWith('group:')
+        const id = key.slice(folder ? 6 : 5)
+        const name = (folder ? groupNames : bookNames).get(id) ?? ''
+        const position = mode === 'recent' && !folder ? readLocal<Pick<Record, 'positionAt'> | null>('record.' + id, null) : null
+        return { key, folder, name, readAt: Date.parse(position?.positionAt ?? '') || 0 }
+      }).sort((a, b) => Number(b.folder) - Number(a.folder) || b.readAt - a.readAt || compareNames(a.name, b.name))
+        .map(item => item.key)
+    }
+    const folders = childGroups.map(item => shelfFolderButton(item, sortable, sortable || !!group || childGroups.length > 1, displayOrder))
     const books = visible.map(info => {
       const button = document.createElement('button')
       button.type = 'button'
       button.dataset.id = info.id
-      button.setAttribute('aria-keyshortcuts', 'Alt+ArrowLeft Alt+ArrowRight Shift+F10')
-      button.onkeydown = event => moveShelfTileByKey(button, event)
+      button.setAttribute('aria-keyshortcuts', sortable ? 'Alt+ArrowLeft Alt+ArrowRight Shift+F10' : 'Shift+F10')
+      if (sortable) button.onkeydown = event => moveShelfTileByKey(button, event)
       const displayName = bookDisplayName(info.name)
       const cover = shelfCover(info.id)
+      cover.dataset.coverTitle = displayName
       const title = document.createElement('span')
       title.className = 'shelf-title'
       title.textContent = displayName
@@ -963,6 +1404,8 @@ export function createBookshelf({
           button.setAttribute('aria-pressed', String(selectedShelfBooks.has(info.id)))
           paintShelfSelection()
         }
+        addShelfDragHandle(cover)
+        enableShelfDrag(button, true)
         return button
       }
       addShelfDragHandle(cover)
@@ -980,6 +1423,17 @@ export function createBookshelf({
         event.preventDefault()
         if (fileInput.disabled) return
         renameShelfFolder.hidden = moveShelfFolder.hidden = removeShelfFolder.hidden = true
+        openShelfLocation.hidden = !onComputer
+        openShelfLocation.onclick = async () => {
+          bookActions.hidePopover()
+          button.focus({ preventScroll: true })
+          try {
+            const name = await openReadableBookLocation(info)
+            showShelfGroupStatus('已打开「' + name + '」所在目录。')
+          } catch (error) {
+            showShelfGroupStatus(error instanceof Error ? error.message : '无法打开可读副本。')
+          }
+        }
         removeBookButton.hidden = false
         moveShelfBook.hidden = !shelfGroups.length
         moveShelfBook.onclick = () => {
@@ -992,7 +1446,7 @@ export function createBookshelf({
         ungroupShelfBook.onclick = () => {
           bookActions.hidePopover()
           if (fileInput.disabled) return
-          if (!saveLibrary(moveBooks(library, new Set([info.id])))) {
+          if (!saveBookPlacement(new Set([info.id]))) {
             showShelfGroupStatus(status.textContent ?? '')
             button.focus({ preventScroll: true })
             return
@@ -1014,7 +1468,25 @@ export function createBookshelf({
     const tiles = [...folders, ...books]
     const byKey = new Map(tiles.map(tile => [shelfTileKey(tile), tile]))
     const order = group ? shelfFolderOrders[group.id] ?? [] : shelfRootOrder
-    shelfGrid.replaceChildren(...orderTiles([...byKey.keys()], order).map(key => byKey.get(key)!))
+    const manualKeys = orderTiles([...byKey.keys()], order)
+    const orderedTiles = displayOrder(manualKeys, group?.id).map(key => byKey.get(key)!)
+    if (group) {
+      const parent = shelfGroups.find(item => item.id === group.parentId)
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.dataset.parentPile = ''
+      const title = document.createElement('span')
+      title.className = 'shelf-title'
+      title.textContent = '↑ ' + (parent?.name ?? '书架')
+      button.setAttribute('aria-label', '返回上一级「' + (parent?.name ?? '书架') + '」')
+      button.onclick = () => {
+        openShelfGroup(parent?.id ?? allShelfGroups)
+        focusCurrentShelf()
+      }
+      button.append(shelfFolderIcon(displayOrder, parent), title)
+      orderedTiles.unshift(button)
+    }
+    shelfGrid.replaceChildren(...orderedTiles)
   }
 
   async function deleteShelfBook(info: BookInfo) {
@@ -1074,7 +1546,25 @@ export function createBookshelf({
     }
   }
 
-  async function importBook(file: File) {
+  type ImportBatch = {
+    existing: Map<string, ShelfBook>
+    pending: Map<string, Book>
+  }
+
+  function saveImportedBooks(books: readonly BookInfo[], groupId?: string) {
+    const previous = library
+    if (groupId !== undefined && !shelfLayout.groups[groupId]?.value) return false
+    if (!saveLibrary([...library, ...books])) return false
+    if (groupId === undefined || commitShelfLayout((next, at) => {
+      for (const { id } of books) next.placements[id] = { at, value: groupId }
+    })) return true
+
+    saveLocal('library', previous)
+    library = previous
+    return false
+  }
+
+  async function importBook(file: File, groupId?: string, batch?: ImportBatch) {
     const name = file.name
     const pdf = /\.pdf$/i.test(name) ? file.slice(0, file.size, 'application/pdf') : undefined
     const imported = /\.epub$/i.test(file.name) ? await readEpub(file) : undefined
@@ -1097,23 +1587,30 @@ export function createBookshelf({
       }
       parsed.id = 'epub-' + parsed.id
     }
-    const existing = library.find(info => info.id === parsed.id)
+    if (batch?.pending.has(parsed.id)) {
+      return { id: parsed.id, added: false, upgraded: false, pendingDuplicate: true }
+    }
+    const existing = batch ? batch.existing.get(parsed.id) : library.find(info => info.id === parsed.id)
     if (existing) {
-      const stored = imported && await loadBook(parsed.id)
-      const upgraded = Boolean(imported && (!stored?.epub?.pages || stored.epub.coverKey === undefined))
+      const stored = !pdf && await loadBook(parsed.id)
+      const upgraded = Boolean(imported && (!stored || !stored.epub?.pages || stored.epub.coverKey === undefined))
       if (upgraded) {
-        const stored = { ...parsed, name: existing.name, epub: imported?.epub }
+        const stored = { ...parsed, name: existing.name, epub: imported?.epub, source: file.slice() }
         await storeBook(stored)
         queueUpload(stored)
+      } else if (stored && !stored.source) {
+        await storeBook({ ...stored, source: file.slice() })
       }
       return { id: parsed.id, added: false, upgraded }
     }
     if (!pdf && !imported && !parsed.blocks.some(block => block.text.trim())) throw new Error('文档没有可阅读的文字')
-    const stored = { ...parsed, name, epub: imported?.epub, ...(pdf && { pdf }) }
+    const stored = { ...parsed, name, epub: imported?.epub, ...(pdf ? { pdf } : { source: file.slice() }) }
     await storeBook(stored)
-    const updated = [...library, { id: parsed.id, name }]
-    if (!saveLibrary(updated)) throw new Error('无法保存书架')
-    queueUpload(stored)
+    if (batch) batch.pending.set(parsed.id, stored)
+    else {
+      if (!saveImportedBooks([{ id: parsed.id, name }], groupId)) throw new Error('无法将文档保存到所选位置。')
+      queueUpload(stored)
+    }
     return { id: parsed.id, added: true, upgraded: false }
   }
 
@@ -1130,13 +1627,18 @@ export function createBookshelf({
 
   fileInput.hidden = false
   fileInput.onchange = async () => {
-    const file = fileInput.files?.[0]
+    const files = Array.from(fileInput.files || [])
     fileInput.value = ''
-    if (!file || fileInput.disabled) return
+    if (!files.length || fileInput.disabled) return
+    const groupId = currentShelfGroup()?.id
+    if (files.length > 1) {
+      await importBooks(files, groupId)
+      return
+    }
     status.textContent = '正在导入…'
     setLibraryBusy(true)
     try {
-      const { id, added, upgraded } = await importBook(file)
+      const { id, added, upgraded } = await importBook(files[0], groupId)
       if (added) paintLibrary()
       status.textContent = upgraded ? '已更新 EPUB 的显示样式和书内资源。' : added ? '' : '这份文档已在书架中。'
       await openBook(id, upgraded)
@@ -1157,6 +1659,7 @@ export function createBookshelf({
     const files = Array.from(folderInput.files || [])
     folderInput.value = ''
     if (fileInput.disabled) return
+    const groupId = currentShelfGroup()?.id
     const documents = files
       .filter(file => /\.(txt|md|markdown|epub|pdf)$/i.test(file.name))
       .sort((a, b) => a.webkitRelativePath.localeCompare(b.webkitRelativePath, 'zh-CN', { numeric: true }))
@@ -1164,28 +1667,60 @@ export function createBookshelf({
       folderStatus.textContent = '文件夹中没有 TXT、Markdown、EPUB 或 PDF 文档。'
       return
     }
+    await importBooks(documents, groupId)
+  }
 
+  async function importBooks(documents: File[], groupId?: string) {
+    const batchSize = 32
+    const batch: ImportBatch = { existing: new Map(library.map(info => [info.id, info])), pending: new Map() }
     let added = 0
     let duplicates = 0
+    let pendingDuplicates = 0
     let upgraded = 0
     let failed = 0
     let refresh: string | undefined
+    function commitBatch() {
+      if (!batch.pending.size) return
+      let uploaded: Promise<void> | undefined
+      const entries = Array.from(batch.pending.values(), ({ id, name }) => ({ id, name }))
+      if (saveImportedBooks(entries, groupId)) {
+        for (const entry of entries) batch.existing.set(entry.id, entry)
+        for (const book of batch.pending.values()) uploaded = queueUpload(book)
+        added += entries.length
+        duplicates += pendingDuplicates
+      } else {
+        failed += entries.length + pendingDuplicates
+      }
+      batch.pending.clear()
+      pendingDuplicates = 0
+      return uploaded
+    }
+
     setLibraryBusy(true)
     try {
       for (const [index, file] of documents.entries()) {
+        const pdf = /\.pdf$/i.test(file.name)
+        if (pdf) await commitBatch()
         folderStatus.textContent = '正在读取文件 ' + (index + 1) + ' / ' + documents.length + '…'
         try {
-          const imported = await importBook(file)
-          if (imported.added) added++
-          else if (imported.upgraded) {
+          const imported = await importBook(file, groupId, batch)
+          if (imported.upgraded) {
             upgraded++
             if (imported.id === currentBookId()) refresh = imported.id
           }
-          else duplicates++
+          else if (imported.pendingDuplicate) pendingDuplicates++
+          else if (!imported.added) duplicates++
         } catch {
           failed++
         }
+        if (pdf && batch.pending.size) {
+          if (onComputer) folderStatus.textContent = '正在同步文件 ' + (index + 1) + ' / ' + documents.length + '…'
+          await commitBatch()
+        } else if (batch.pending.size === batchSize) {
+          commitBatch()
+        }
       }
+      commitBatch()
       folderStatus.textContent = '已添加 ' + added + ' 份文档。' +
         (upgraded ? '已更新 ' + upgraded + ' 本 EPUB。' : '') +
         (duplicates ? '已跳过 ' + duplicates + ' 份重复文档。' : '') +
@@ -1209,12 +1744,19 @@ export function createBookshelf({
   return {
     get books(): readonly ShelfBook[] { return library },
     get busy() { return fileInput.disabled },
+    get shelfLayout() { return shelfLayout },
+    receiveShelfLayout,
     setLibraryBusy,
     hideImportControls() {
       fileInput.closest('label')!.hidden = true
       addFolder.hidden = true
     },
     useAndroidBook(info: BookInfo) { library = [info] },
+    receiveMissingBooks(entries: BookInfo[]) {
+      const known = new Set(library.map(info => info.id))
+      const missing = entries.filter(entry => !known.has(entry.id))
+      if (missing.length && saveLibrary([...library, ...missing])) paintLibrary()
+    },
     receiveBook(entry: BookInfo) {
       const updated = library.some(info => info.id === entry.id)
         ? library.map(info => info.id === entry.id ? { ...info, ...entry } : info)
@@ -1222,6 +1764,9 @@ export function createBookshelf({
       return saveLibrary(updated)
     },
     paintLibrary,
+    refreshRecentOrder() {
+      if (sortMode === 'recent') paintLibrary()
+    },
     showOpenedBook(id: string, refresh: boolean) {
       if (refresh) return paintLibrary()
       shelfGrid.querySelector('[aria-current]')?.removeAttribute('aria-current')
@@ -1233,5 +1778,6 @@ export function createBookshelf({
       }
     },
     finishShelfSelectionBox,
+    finishFolderTransition,
   }
 }

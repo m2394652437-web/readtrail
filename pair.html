@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>连接阅迹</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { max-width: 26rem; margin: 3rem auto; padding: 0 1.25rem; font: 1rem/1.6 system-ui, sans-serif; }
+    button, a { font: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>连接阅迹</h1>
+    <p id="address"></p>
+    <p id="app-option" hidden><a id="app">在 Android 阅迹中连接</a></p>
+    <button id="browser" type="button" hidden>在浏览器中连接</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script type="module">
+    const code = new URLSearchParams(location.hash.slice(1)).get('code')
+    history.replaceState(null, '', location.pathname)
+    const status = document.getElementById('status')
+    const browser = document.getElementById('browser')
+
+    if (!code || !/^[\x21-\x7e]{1,128}$/.test(code)) {
+      status.textContent = '配对链接无效，请重新扫描电脑上的二维码。'
+    } else {
+      document.getElementById('address').textContent = location.host
+      if (/Android/i.test(navigator.userAgent)) {
+        const params = new URLSearchParams({ server: location.host, code })
+        document.getElementById('app').href = 'readtrail://pair?' + params
+        document.getElementById('app-option').hidden = false
+      }
+      browser.hidden = false
+      browser.onclick = async () => {
+        browser.disabled = true
+        status.textContent = '正在连接电脑…'
+        try {
+          const response = await fetch('/api/library', {
+            headers: { 'X-Reader-Code': code },
+            cache: 'no-store',
+            redirect: 'error',
+          })
+          if (response.status === 401) {
+            status.textContent = '配对码不正确，请重新扫码。'
+            return
+          }
+          if (!response.ok) throw new Error()
+          await response.body?.cancel()
+          localStorage.setItem('readtrail.v1.syncCode', JSON.stringify(code))
+          location.replace('/')
+        } catch {
+          status.textContent = '连接失败。请确认两台设备在同一网络，且电脑上的阅迹正在运行。'
+        } finally {
+          browser.disabled = false
+        }
+      }
+    }
+  </script>
+</body>
+</html>
